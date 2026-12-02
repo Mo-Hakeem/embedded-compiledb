@@ -80,10 +80,20 @@ async function generate(): Promise<void> {
     written.push({ config: c, file: writeDb(root, c.entries, suffix) });
   }
   const prev = contextGlobalState.get<string>(STATE_KEY);
-  const chosen = written.find((w) => w.config.name === prev) ?? written[0];
+  // default: richest config (most entries) when nothing remembered
+  const chosen = written.find((w) => w.config.name === prev)
+    ?? written.reduce((a, b) => (b.config.entries.length > a.config.entries.length ? b : a));
   // make root compile_commands.json reflect active config
   const rootDb = path.join(root, 'compile_commands.json');
   fs.copyFileSync(chosen.file, rootDb);
+  // manifest for the projects panel
+  fs.writeFileSync(path.join(root, 'compiledb.manifest.json'), JSON.stringify({
+    active: chosen.config.name,
+    configs: written.map((w) => ({
+      name: w.config.name, kind: w.config.kind, source: w.config.source,
+      file: path.basename(w.file), entries: w.config.entries.length,
+    })),
+  }, null, 2) + '\n', 'utf8');
   await contextGlobalState.update(STATE_KEY, chosen.config.name);
   updateStatus(chosen.config.name);
   vscode.window.showInformationMessage(
@@ -216,6 +226,75 @@ async function writeCompileFlags(): Promise<void> {
     `CompileDB: wrote ${flags.size} flags → compile_flags.txt (clangd picks it up on reload)`);
 }
 
+interface ManifestConfig {
+  name: string; kind: string; source: string; file: string; entries: number;
+}
+interface Manifest { active: string; configs: ManifestConfig[] }
+
+function panelHtml(manifest: Manifest | null, root: string): string {
+  const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const rows = manifest?.configs.map((c) => {
+    const active = c.name === manifest.active;
+    return `<tr class="${active ? 'active' : ''}" data-name="${esc(c.name)}">
+      <td>${active ? '● ' : ''}<b>${esc(c.name)}</b></td>
+      <td><span class="kind">${esc(c.kind)}</span></td>
+      <td class="mono dim">${esc(c.source.replace(root, '.'))}</td>
+      <td class="num">${c.entries}</td>
+      <td class="dim">${esc(c.file)}</td></tr>`;
+  }).join('') ?? `<tr><td colspan="5" class="dim">No manifest — run "CompileDB: Generate" first</td></tr>`;
+  return `<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+  body{font-family:var(--vscode-font-family);color:var(--vscode-foreground);padding:12px;background:var(--vscode-editor-background)}
+  h1{font-size:15px}.dim{opacity:.55;font-size:11px}.mono{font-family:monospace;font-size:10px}
+  table{border-collapse:collapse;width:100%;font-size:12px;margin-top:8px}
+  td,th{border:1px solid var(--vscode-panel-border);padding:5px 9px;text-align:left}
+  th{background:var(--vscode-sideBar-background)}
+  tr{cursor:pointer}tr:hover{background:var(--vscode-list-hoverBackground)}
+  tr.active{background:var(--vscode-list-inactiveSelectionBackground)}
+  .kind{background:var(--vscode-badge-background);color:var(--vscode-badge-foreground);border-radius:8px;padding:1px 8px;font-size:10px}
+  .num{text-align:right}.hint{font-size:11px;opacity:.6;margin-top:10px}
+  </style></head><body>
+  <h1>CompileDB — Projects <span class="dim">${manifest ? 'active: ' + esc(manifest.active) : ''}</span></h1>
+  <div class="hint">Click a row to make it the active compile_commands.json for clangd.</div>
+  <table><tr><th>Config</th><th>Kind</th><th>Source</th><th>Entries</th><th>DB file</th></tr>${rows}</table>
+  <script>
+  const vscode = acquireVsCodeApi();
+  document.querySelectorAll('tr[data-name]').forEach(function(r){
+    r.addEventListener('click',function(){ vscode.postMessage({type:'select',name:r.getAttribute('data-name')}); });
+  });
+  </script></body></html>`;
+}
+
+async function showPanel(): Promise<void> {
+  const root = wsRoot();
+  if (!root) return;
+  const mPath = path.join(root, 'compiledb.manifest.json');
+  let manifest: Manifest | null = null;
+  if (fs.existsSync(mPath)) {
+    try { manifest = JSON.parse(fs.readFileSync(mPath, 'utf8')); } catch { manifest = null; }
+  }
+  const panel = vscode.window.createWebviewPanel(
+    'compiledb.panel', 'CompileDB Projects', vscode.ViewColumn.One,
+    { enableScripts: true, retainContextWhenHidden: true });
+  panel.webview.html = panelHtml(manifest, root);
+  panel.webview.onDidReceiveMessage(async (msg: { type: string; name?: string }) => {
+    if (msg.type !== 'select' || !msg.name || !manifest) return;
+    const cfg = manifest.configs.find((c) => c.name === msg.name);
+    if (!cfg) return;
+    const src = path.join(root, cfg.file);
+    if (!fs.existsSync(src)) {
+      vscode.window.showWarningMessage(`CompileDB: ${cfg.file} missing — re-run Generate`);
+      return;
+    }
+    fs.copyFileSync(src, path.join(root, 'compile_commands.json'));
+    manifest.active = cfg.name;
+    fs.writeFileSync(mPath, JSON.stringify(manifest, null, 2) + '\n', 'utf8');
+    await contextGlobalState.update(STATE_KEY, cfg.name);
+    updateStatus(cfg.name);
+    panel.webview.html = panelHtml(manifest, root);
+    vscode.window.showInformationMessage(`CompileDB: active → ${cfg.name}`);
+  });
+}
+
 export function activate(context: vscode.ExtensionContext) {
   contextGlobalState = context.globalState;
   statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 50);
@@ -228,6 +307,7 @@ export function activate(context: vscode.ExtensionContext) {
     vscode.commands.registerCommand('compiledb.installLint', installLint),
     vscode.commands.registerCommand('compiledb.ensureCMake', ensureCMake),
     vscode.commands.registerCommand('compiledb.writeCompileFlags', writeCompileFlags),
+    vscode.commands.registerCommand('compiledb.showPanel', showPanel),
   );
   updateStatus();
 }

@@ -5,6 +5,7 @@
   "version": "0.1.0",
   "publisher": "MohamedHakeem",
   "license": "MIT",
+  "icon": "icon.png",
   "repository": { "type": "git", "url": "https://github.com/Mo-Hakeem/embedded-compiledb.git" },
   "keywords": ["compile_commands", "clangd", "keil", "iar", "platformio", "embedded", "compile-flags"],
   "engines": { "vscode": "^1.85.0" },
@@ -18,7 +19,8 @@
       { "command": "compiledb.refreshStatus", "title": "CompileDB: Refresh Status", "icon": "$(refresh)" },
       { "command": "compiledb.installLint", "title": "CompileDB: Install Embedded .clang-tidy Ruleset", "icon": "$(shield)" },
       { "command": "compiledb.ensureCMake", "title": "CompileDB: Ensure CMake compile_commands.json", "icon": "$(cmake)" },
-      { "command": "compiledb.writeCompileFlags", "title": "CompileDB: Write compile_flags.txt (clangd)", "icon": "$(new-file)" }
+      { "command": "compiledb.writeCompileFlags", "title": "CompileDB: Write compile_flags.txt (clangd)", "icon": "$(new-file)" },
+      { "command": "compiledb.showPanel", "title": "CompileDB: Show Projects Panel", "icon": "$(list-tree)" }
     ],
     "menus": {
       "explorer/context": [

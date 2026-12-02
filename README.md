@@ -4,6 +4,35 @@ Generates `compile_commands.json` for embedded projects that don't use CMake,
 so [clangd](https://clangd.llvm.org/) gets real compile flags for goto-def,
 hover, and diagnostics. First step of the *embedded-clangd* track.
 
+## Requirements
+
+**Mandatory:**
+
+- **clangd must be installed and running** — this extension only *generates*
+  the DB; clangd consumes it. Install Microsoft's **clangd** extension
+  (`llvm-vs-code-extensions.vscode-clangd`), then run
+  `Ctrl+Shift+P → clangd: Restart language server` (or reload the window)
+  after generating so it picks up the new `compile_commands.json`.
+- **Open the project folder** — files must live inside the workspace root
+  for paths to resolve correctly.
+
+**Per project type (only what's needed for that flow):**
+
+| Flow | Extra requirement |
+|---|---|
+| Keil `.uvprojx`, IAR `.ewp`, `.cproject`, Makefile | None — fully offline, no toolchain needed |
+| CMake | `cmake` on `PATH` for `Ensure CMake` (and a configured toolchain so it can actually generate) |
+| PlatformIO | `pio` CLI; run `pio run -t compiledb` once per env before Generate |
+| `compile_flags.txt` | None — fallback clangd reads natively |
+
+**Optional, for clangd correctness:**
+
+- Vendor/toolchain headers clangd can't find (ARM GCC builtins, CMSIS, FSP):
+  add the include path via `compiledb.extraFlags` or a `.clangd` file
+  (`CompileFlags: Add:`), or set clangd's `--query-driver` to your compiler.
+- ARMClang/AC6 projects: set `compiledb.compiler` to `armclang` and
+  `compiledb.extraFlags` accordingly.
+
 ## Supported project formats (#26)
 
 | Format | How |
@@ -23,6 +52,10 @@ mirroring the active config — so goto-def follows the active `#if` tree.
 
 - `CompileDB: Generate compile_commands.json` — detect, parse, write
 - `CompileDB: Switch Active Configuration` — quick-pick (also on the status bar)
+- `CompileDB: Show Projects Panel` — table of every discovered project/config
+  (kind, source, entry count); click a row to make it active
+- Generate writes `compiledb.manifest.json` — the panel's data source; the
+  richest config (most entries + flags) becomes the default active one
 - Active config persists across reloads (`globalState`)
 
 ## More commands

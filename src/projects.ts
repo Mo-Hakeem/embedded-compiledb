@@ -297,9 +297,13 @@ export function findProjectFiles(root: string): { uvprojx: string[]; ewp: string
     let ents: fs.Dirent[];
     try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
     for (const e of ents) {
-      if (e.name === 'node_modules' || e.name.startsWith('.git')) continue;
       const p = path.join(dir, e.name);
-      if (e.isDirectory()) { walk(p, depth + 1); continue; }
+      if (e.isDirectory()) {
+        if (e.name === 'node_modules' || e.name.startsWith('.')) continue;
+        walk(p, depth + 1);
+        continue;
+      }
+      if (e.name === 'node_modules') continue;
       if (e.name.endsWith('.uvprojx')) uvprojx.push(p);
       else if (e.name.endsWith('.ewp')) ewp.push(p);
       else if (e.name === 'platformio.ini') pio.push(p);
