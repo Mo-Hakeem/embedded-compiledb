@@ -21,6 +21,34 @@ function compilerAndExtra(): [string, string[]] {
   ];
 }
 
+let contextGlobalState: vscode.Memento;
+let extContext: vscode.ExtensionContext;
+
+// Per-workspace storage for per-config DBs + manifest — keeps the
+// workspace Explorer clean; only root compile_commands.json is visible.
+function storeDir(root: string): string {
+  let h = 0;
+  for (const ch of root) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+  const dir = path.join(extContext.globalStorageUri.fsPath, 'compiledb', 'ws' + h.toString(16));
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+function readManifest(dir: string): Manifest | null {
+  const p = path.join(dir, 'compiledb.manifest.json');
+  if (!fs.existsSync(p)) return null;
+  try { return JSON.parse(fs.readFileSync(p, 'utf8')); } catch { return null; }
+}
+
+// remove DBs/manifests written by older versions at the workspace root
+function cleanLegacyRoot(root: string): void {
+  for (const f of fs.readdirSync(root)) {
+    if (/^compile_commands\..+\.json$/.test(f) || f === 'compiledb.manifest.json') {
+      try { fs.unlinkSync(path.join(root, f)); } catch { /* ignore */ }
+    }
+  }
+}
+
 async function generate(): Promise<void> {
   const root = wsRoot();
   if (!root) { vscode.window.showWarningMessage('CompileDB: no workspace folder'); return; }
@@ -73,54 +101,65 @@ async function generate(): Promise<void> {
     return;
   }
 
-  // write per-config files + pick active
+  // write per-config files into extension storage + pick active
+  const store = storeDir(root);
+  cleanLegacyRoot(root);
   const written: { config: CompileDbConfig; file: string }[] = [];
   for (const c of usable) {
     const suffix = usable.length > 1 ? '.' + sanitize(c.name) : '';
-    written.push({ config: c, file: writeDb(root, c.entries, suffix) });
+    written.push({ config: c, file: writeDb(store, c.entries, suffix) });
   }
   const prev = contextGlobalState.get<string>(STATE_KEY);
   // default: richest config (most entries) when nothing remembered
   const chosen = written.find((w) => w.config.name === prev)
     ?? written.reduce((a, b) => (b.config.entries.length > a.config.entries.length ? b : a));
-  // make root compile_commands.json reflect active config
+  // root compile_commands.json is the only file clangd needs
   const rootDb = path.join(root, 'compile_commands.json');
   fs.copyFileSync(chosen.file, rootDb);
-  // manifest for the projects panel
-  fs.writeFileSync(path.join(root, 'compiledb.manifest.json'), JSON.stringify({
+  // manifest for the projects panel / switcher
+  const manifest: Manifest = {
     active: chosen.config.name,
     configs: written.map((w) => ({
       name: w.config.name, kind: w.config.kind, source: w.config.source,
       file: path.basename(w.file), entries: w.config.entries.length,
     })),
-  }, null, 2) + '\n', 'utf8');
+  };
+  fs.writeFileSync(path.join(store, 'compiledb.manifest.json'),
+    JSON.stringify(manifest, null, 2) + '\n', 'utf8');
   await contextGlobalState.update(STATE_KEY, chosen.config.name);
   updateStatus(chosen.config.name);
   vscode.window.showInformationMessage(
     `CompileDB: wrote ${usable.length} config(s); active = ${chosen.config.name} (${chosen.config.entries.length} entries) → ${rootDb}`);
 }
 
-let contextGlobalState: vscode.Memento;
-
 async function switchConfig(): Promise<void> {
   const root = wsRoot();
   if (!root) return;
-  const [compiler, extra] = compilerAndExtra();
-  void compiler; void extra;
-  // discover generated per-config files
-  const files = fs.readdirSync(root).filter((f) => /^compile_commands\..+\.json$/.test(f));
-  if (!files.length) {
-    vscode.window.showInformationMessage('CompileDB: no per-config DBs — run Generate first');
+  const store = storeDir(root);
+  const manifest = readManifest(store);
+  if (!manifest?.configs.length) {
+    vscode.window.showInformationMessage('CompileDB: no configs — run Generate first');
     return;
   }
   const pick = await vscode.window.showQuickPick(
-    files.map((f) => ({ label: f, config: f })), { placeHolder: 'Active compile DB for clangd' });
+    manifest.configs.map((c) => ({
+      label: `${c.name === manifest.active ? '$(check) ' : ''}${c.name}`,
+      description: `${c.kind} · ${c.entries} entries`,
+      config: c,
+    })), { placeHolder: 'Active compile DB for clangd' });
   if (!pick) return;
-  fs.copyFileSync(path.join(root, pick.config), path.join(root, 'compile_commands.json'));
-  const name = pick.config.replace(/^compile_commands\./, '').replace(/\.json$/, '');
-  await contextGlobalState.update(STATE_KEY, name);
-  updateStatus(name);
-  vscode.window.showInformationMessage(`CompileDB: active config → ${name}`);
+  const src = path.join(store, pick.config.file);
+  if (!fs.existsSync(src)) {
+    vscode.window.showWarningMessage(`CompileDB: ${pick.config.file} missing — re-run Generate`);
+    return;
+  }
+  fs.copyFileSync(src, path.join(root, 'compile_commands.json'));
+  manifest.active = pick.config.name;
+  fs.writeFileSync(path.join(store, 'compiledb.manifest.json'),
+    JSON.stringify(manifest, null, 2) + '\n', 'utf8');
+  await contextGlobalState.update(STATE_KEY, pick.config.name);
+  updateStatus(pick.config.name);
+  vscode.window.showInformationMessage(`CompileDB: active config → ${pick.config.name}`);
 }
 
 function updateStatus(name?: string) {
@@ -267,11 +306,8 @@ function panelHtml(manifest: Manifest | null, root: string): string {
 async function showPanel(): Promise<void> {
   const root = wsRoot();
   if (!root) return;
-  const mPath = path.join(root, 'compiledb.manifest.json');
-  let manifest: Manifest | null = null;
-  if (fs.existsSync(mPath)) {
-    try { manifest = JSON.parse(fs.readFileSync(mPath, 'utf8')); } catch { manifest = null; }
-  }
+  const store = storeDir(root);
+  const manifest = readManifest(store);
   const panel = vscode.window.createWebviewPanel(
     'compiledb.panel', 'CompileDB Projects', vscode.ViewColumn.One,
     { enableScripts: true, retainContextWhenHidden: true });
@@ -280,14 +316,15 @@ async function showPanel(): Promise<void> {
     if (msg.type !== 'select' || !msg.name || !manifest) return;
     const cfg = manifest.configs.find((c) => c.name === msg.name);
     if (!cfg) return;
-    const src = path.join(root, cfg.file);
+    const src = path.join(store, cfg.file);
     if (!fs.existsSync(src)) {
       vscode.window.showWarningMessage(`CompileDB: ${cfg.file} missing — re-run Generate`);
       return;
     }
     fs.copyFileSync(src, path.join(root, 'compile_commands.json'));
     manifest.active = cfg.name;
-    fs.writeFileSync(mPath, JSON.stringify(manifest, null, 2) + '\n', 'utf8');
+    fs.writeFileSync(path.join(store, 'compiledb.manifest.json'),
+      JSON.stringify(manifest, null, 2) + '\n', 'utf8');
     await contextGlobalState.update(STATE_KEY, cfg.name);
     updateStatus(cfg.name);
     panel.webview.html = panelHtml(manifest, root);
@@ -296,10 +333,18 @@ async function showPanel(): Promise<void> {
 }
 
 export function activate(context: vscode.ExtensionContext) {
+  extContext = context;
   contextGlobalState = context.globalState;
   statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 50);
   statusBar.command = 'compiledb.switchConfig';
   context.subscriptions.push(statusBar);
+  // dedicated Generate button — sits left of the config switcher
+  const genBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 49);
+  genBar.text = '$(gear) CompileDB';
+  genBar.tooltip = 'CompileDB: (re)generate compile_commands.json for all discovered configs';
+  genBar.command = 'compiledb.generate';
+  genBar.show();
+  context.subscriptions.push(genBar);
   context.subscriptions.push(
     vscode.commands.registerCommand('compiledb.generate', generate),
     vscode.commands.registerCommand('compiledb.switchConfig', switchConfig),

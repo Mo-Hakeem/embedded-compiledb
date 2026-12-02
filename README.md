@@ -51,11 +51,17 @@ Projects with several targets/envs get one DB per config
 mirroring the active config — so goto-def follows the active `#if` tree.
 
 - `CompileDB: Generate compile_commands.json` — detect, parse, write
+  (also a `$(gear) CompileDB` button on the status bar)
 - `CompileDB: Switch Active Configuration` — quick-pick (also on the status bar)
 - `CompileDB: Show Projects Panel` — table of every discovered project/config
   (kind, source, entry count); click a row to make it active
-- Generate writes `compiledb.manifest.json` — the panel's data source; the
-  richest config (most entries + flags) becomes the default active one
+- Generate writes `compiledb.manifest.json`; the richest config (most
+  entries + flags) becomes the default active one
+- **Only `compile_commands.json` appears in your workspace** — per-config
+  DBs and the manifest live in the extension's global storage
+  (`globalStorage/compiledb/ws<hash>/`), so re-running Generate never
+  litters the Explorer. Older root-level `compile_commands.*.json` files
+  are cleaned up automatically.
 - Active config persists across reloads (`globalState`)
 
 ## More commands
