@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<project>
+  <name>Firmware</name>
+  <group>
+    <name>Src</name>
+    <file>
+      <name>src\app.c</name>
+    </file>
+  </group>
+  <settings>
+    <name>ICCARM</name>
+    <data>
+      <settings>
+        <name>C/C++ Compiler</name>
+        <data>
+          <option>
+            <name>CCDefines</name>
+            <state>value</state>
+            <data>EWP_FLAG;OTHER=1</data>
+          </option>
+          <option>
+            <name>CCIncludePath</name>
+            <state>value</state>
+            <data>$PROJ_DIR$\inc;$PROJ_DIR$\Drivers</data>
+          </option>
+        </data>
+      </settings>
+    </data>
+  </settings>
+</project>

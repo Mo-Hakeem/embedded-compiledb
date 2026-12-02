@@ -1,0 +1,45 @@
+{
+  "name": "embedded-compiledb",
+  "displayName": "Embedded CompileDB — compile_commands.json Onboarding",
+  "description": "Generate compile_commands.json for embedded projects that lack CMake: Keil .uvprojx, IAR .ewp, PlatformIO, and Make/CMake detection — with multi-config switching for clangd.",
+  "version": "0.1.0",
+  "publisher": "MohamedHakeem",
+  "license": "MIT",
+  "repository": { "type": "git", "url": "https://github.com/Mo-Hakeem/embedded-compiledb.git" },
+  "keywords": ["compile_commands", "clangd", "keil", "iar", "platformio", "embedded", "compile-flags"],
+  "engines": { "vscode": "^1.85.0" },
+  "categories": ["Other", "Programming Languages"],
+  "activationEvents": [],
+  "main": "./out/extension.js",
+  "contributes": {
+    "commands": [
+      { "command": "compiledb.generate", "title": "CompileDB: Generate compile_commands.json", "icon": "$(gear)" },
+      { "command": "compiledb.switchConfig", "title": "CompileDB: Switch Active Configuration", "icon": "$(symbol-misc)" },
+      { "command": "compiledb.refreshStatus", "title": "CompileDB: Refresh Status", "icon": "$(refresh)" },
+      { "command": "compiledb.installLint", "title": "CompileDB: Install Embedded .clang-tidy Ruleset", "icon": "$(shield)" }
+    ],
+    "menus": {
+      "explorer/context": [
+        { "command": "compiledb.generate", "when": "resourceExtname =~ /\\.(uvprojx|ewp|ini)$/", "group": "navigation" }
+      ]
+    },
+    "configuration": {
+      "title": "Embedded CompileDB",
+      "properties": {
+        "compiledb.compiler": {
+          "type": "string",
+          "default": "arm-none-eabi-gcc",
+          "description": "Compiler command written into compile_commands.json entries (first argv element)"
+        },
+        "compiledb.extraFlags": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": [],
+          "description": "Extra flags appended to every generated entry (e.g. --target=arm-arm-none-eabi)"
+        }
+      }
+    }
+  },
+  "scripts": { "vscode:prepublish": "npm run compile", "compile": "tsc -p ./", "watch": "tsc -watch -p ./", "test": "npm run compile && node --test test/" },
+  "devDependencies": { "@types/node": "^20.0.0", "@types/vscode": "^1.85.0", "typescript": "^5.4.0" }
+}
