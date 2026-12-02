@@ -2,8 +2,8 @@ import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
 import {
-  CompileDbConfig, findCmakeDb, findProjectFiles, parseEwp,
-  parsePlatformIO, parseUvprojx, sanitize, writeDb,
+  CompileDbConfig, findCmakeDb, findProjectFiles, parseCproject,
+  parseEwp, parseMakefile, parsePlatformIO, parseUvprojx, sanitize, writeDb,
 } from './projects';
 
 let statusBar: vscode.StatusBarItem;
@@ -41,6 +41,18 @@ async function generate(): Promise<void> {
   }
   for (const p of found.pio) {
     configs.push(...parsePlatformIO(path.dirname(p), compiler, extra));
+  }
+  for (const f of found.cproject) {
+    const xml = fs.readFileSync(f, 'utf8');
+    const dir = path.dirname(f);
+    // .cproject lives at project root; workspace root is best-effort parent
+    configs.push(...parseCproject(xml, dir, root, compiler, extra)
+      .map((c) => ({ ...c, source: f })));
+  }
+  for (const mk of found.makefiles) {
+    try {
+      configs.push(...parseMakefile(mk, path.dirname(mk), compiler, extra));
+    } catch { /* unparsable makefile */ }
   }
   for (const db of findCmakeDb(root)) {
     if (fs.existsSync(db)) {
@@ -139,6 +151,71 @@ async function installLint(): Promise<void> {
     'For ISR/RTOS rules see the extension README (custom checks planned).');
 }
 
+async function ensureCMake(): Promise<void> {
+  const root = wsRoot();
+  if (!root) return;
+  const hasLists = (() => {
+    const walk = (dir: string, d: number): boolean => {
+      if (d > 3) return false;
+      let ents: fs.Dirent[];
+      try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch { return false; }
+      for (const e of ents) {
+        if (e.name === 'CMakeLists.txt') return true;
+        if (e.isDirectory() && !e.name.startsWith('.') && e.name !== 'build') {
+          if (walk(path.join(dir, e.name), d + 1)) return true;
+        }
+      }
+      return false;
+    };
+    return walk(root, 0);
+  })();
+  if (!hasLists) {
+    vscode.window.showInformationMessage('CompileDB: no CMakeLists.txt found');
+    return;
+  }
+  const buildDir = path.join(root, 'build');
+  const db = path.join(buildDir, 'compile_commands.json');
+  if (fs.existsSync(db)) {
+    vscode.window.showInformationMessage('CompileDB: compile_commands.json already exists in build/');
+    return;
+  }
+  const go = await vscode.window.showInformationMessage(
+    'CompileDB: configure CMake with CMAKE_EXPORT_COMPILE_COMMANDS=ON?', 'Configure');
+  if (go !== 'Configure') return;
+  const cp = await import('child_process');
+  const res = cp.spawnSync('cmake', ['-B', 'build', '-DCMAKE_EXPORT_COMPILE_COMMANDS=ON'],
+    { cwd: root, encoding: 'utf8', timeout: 300000 });
+  if (res.status !== 0) {
+    vscode.window.showErrorMessage(`CompileDB: cmake failed — ${(res.stderr || res.stdout || '').slice(0, 300)}`);
+    return;
+  }
+  vscode.window.showInformationMessage('CompileDB: configured — run Generate to adopt the DB');
+  await generate();
+}
+
+async function writeCompileFlags(): Promise<void> {
+  const root = wsRoot();
+  if (!root) return;
+  const dbPath = path.join(root, 'compile_commands.json');
+  if (!fs.existsSync(dbPath)) {
+    vscode.window.showWarningMessage('CompileDB: no compile_commands.json — run Generate first');
+    return;
+  }
+  const entries = JSON.parse(fs.readFileSync(dbPath, 'utf8')) as
+    { arguments?: string[] }[];
+  // union of -D/-I/--target flags (clangd applies them to every file)
+  const flags = new Set<string>();
+  for (const e of entries) {
+    for (const a of e.arguments ?? []) {
+      if (/^(-D|-I|--target=|-std=|-mcpu=|-mthumb|-mfloat)/.test(a)) flags.add(a);
+    }
+  }
+  const out = path.join(root, 'compile_flags.txt');
+  fs.writeFileSync(out, [...flags].join('\n') + '\n', 'utf8');
+  vscode.window.showInformationMessage(
+    `CompileDB: wrote ${flags.size} flags → compile_flags.txt (clangd picks it up on reload)`);
+}
+
 export function activate(context: vscode.ExtensionContext) {
   contextGlobalState = context.globalState;
   statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 50);
@@ -149,6 +226,8 @@ export function activate(context: vscode.ExtensionContext) {
     vscode.commands.registerCommand('compiledb.switchConfig', switchConfig),
     vscode.commands.registerCommand('compiledb.refreshStatus', () => updateStatus()),
     vscode.commands.registerCommand('compiledb.installLint', installLint),
+    vscode.commands.registerCommand('compiledb.ensureCMake', ensureCMake),
+    vscode.commands.registerCommand('compiledb.writeCompileFlags', writeCompileFlags),
   );
   updateStatus();
 }

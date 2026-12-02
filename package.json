@@ -16,7 +16,9 @@
       { "command": "compiledb.generate", "title": "CompileDB: Generate compile_commands.json", "icon": "$(gear)" },
       { "command": "compiledb.switchConfig", "title": "CompileDB: Switch Active Configuration", "icon": "$(symbol-misc)" },
       { "command": "compiledb.refreshStatus", "title": "CompileDB: Refresh Status", "icon": "$(refresh)" },
-      { "command": "compiledb.installLint", "title": "CompileDB: Install Embedded .clang-tidy Ruleset", "icon": "$(shield)" }
+      { "command": "compiledb.installLint", "title": "CompileDB: Install Embedded .clang-tidy Ruleset", "icon": "$(shield)" },
+      { "command": "compiledb.ensureCMake", "title": "CompileDB: Ensure CMake compile_commands.json", "icon": "$(cmake)" },
+      { "command": "compiledb.writeCompileFlags", "title": "CompileDB: Write compile_flags.txt (clangd)", "icon": "$(new-file)" }
     ],
     "menus": {
       "explorer/context": [

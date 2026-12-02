@@ -44,3 +44,42 @@ test('parsePlatformIO: envs with and without build DB', async () => {
   assert.strictEqual(cfgs.find((c) => c.name === 'pio:uno').entries.length, 1);
   assert.strictEqual(cfgs.find((c) => c.name === 'pio:nano_every').entries.length, 0);
 });
+
+test('parseCproject: CDT configs with defines/includes/sources', async () => {
+  const { parseCproject } = await import('../out/projects.js');
+  const fs = require('fs'), os = require('os'), path = require('path');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cdt-'));
+  fs.mkdirSync(path.join(dir, 'Core', 'Src'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'Core', 'Src', 'main.c'), 'int main(){return 0;}');
+  const xml = `<?xml version="1.0"?><cproject><storageModule moduleId="cdtBuildSystem">
+   <configuration name="Debug"><storageModule buildProperties="true"/><data>
+    <tool id="x"><option id="y.GCC_SYMBOLS.x" value="STM32F407;USE_HAL_DRIVER;DEBUG" superClass="z"/>
+     <option id="y.GCC_INCLUDES.x" superClass="z"><listOptionValue value="\${workspace_loc:/MyProj/Core/Inc}"/></option></tool>
+    <sourceEntries><entry flags="0" kind="sourcePath" name="Core/Src"/><entry flags="1" kind="sourcePath" name="Drivers/Excluded"/></sourceEntries>
+   </data></configuration>
+   <configuration name="Release"><data><tool id="x"><option id="y.GCC_SYMBOLS.x" value="NDEBUG"/></tool>
+    <sourceEntries><entry flags="0" kind="sourcePath" name="Core/Src"/></sourceEntries></data></configuration>
+  </storageModule></cproject>`;
+  const cfgs = parseCproject(xml, dir, dir, 'arm-none-eabi-gcc', []);
+  assert.strictEqual(cfgs.length, 2);
+  const dbg = cfgs.find((c) => c.name === 'Debug');
+  assert.strictEqual(dbg.entries.length, 1);
+  assert.ok(dbg.entries[0].arguments.includes('-DSTM32F407'));
+  assert.ok(dbg.entries[0].arguments.some((a) => a.includes('Core/Inc')));
+});
+
+test('parseMakefile: CubeMX-style C_SOURCES/C_DEFS/C_INCLUDES', async () => {
+  const { parseMakefile } = await import('../out/projects.js');
+  const fs = require('fs'), os = require('os'), path = require('path');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mk-'));
+  fs.mkdirSync(path.join(dir, 'Core'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'Core', 'a.c'), '');
+  fs.writeFileSync(path.join(dir, 'Core', 'b.c'), '');
+  const mk = path.join(dir, 'Makefile');
+  fs.writeFileSync(mk, 'C_DEFS = -DUSE_HAL_DRIVER -DSTM32F4\nC_INCLUDES = Core;Drivers/STM32F4xx_HAL_Driver/Inc\nC_SOURCES = $(wildcard Core/*.c)\n');
+  const cfgs = parseMakefile(mk, dir, 'arm-none-eabi-gcc', []);
+  assert.strictEqual(cfgs.length, 1);
+  assert.strictEqual(cfgs[0].entries.length, 2);
+  assert.ok(cfgs[0].entries[0].arguments.includes('-DUSE_HAL_DRIVER'));
+  assert.ok(cfgs[0].entries[0].arguments.some((a) => a.includes('STM32F4xx_HAL_Driver/Inc')));
+});
