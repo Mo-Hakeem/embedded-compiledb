@@ -1,7 +1,7 @@
 {
-  "name": "embedded-compiledb",
-  "displayName": "Embedded CompileDB — compile_commands.json Onboarding",
-  "description": "Generate compile_commands.json for embedded projects that lack CMake: Keil .uvprojx, IAR .ewp, PlatformIO, and Make/CMake detection — with multi-config switching for clangd.",
+  "name": "compiledb",
+  "displayName": "CompileDB",
+  "description": "Generate compile_commands.json for embedded projects — Keil, IAR, PlatformIO, STM32CubeIDE/e2studio (.cproject), Makefile, CMake — so clangd gets real flags, with multi-config switching.",
   "version": "0.1.0",
   "publisher": "MohamedHakeem",
   "license": "MIT",

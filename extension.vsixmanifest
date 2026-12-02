@@ -1,25 +1,23 @@
 <?xml version="1.0" encoding="utf-8"?>
 <PackageManifest Version="2.0.0" xmlns="http://schemas.microsoft.com/developer/vsx-schema/2011" xmlns:d="http://schemas.microsoft.com/developer/vsx-schema-design/2011">
   <Metadata>
-    <Identity Language="en-US" Id="embedded-compiledb" Version="0.1.0" Publisher="MohamedHakeem" />
-    <DisplayName>Embedded CompileDB — compile_commands.json Onboarding</DisplayName>
-    <Description xml:space="preserve">Generate compile_commands.json for embedded projects that lack CMake: Keil .uvprojx, IAR .ewp, PlatformIO, and Make/CMake detection — with multi-config switching for clangd.</Description>
-    <Tags>compile_commands,clangd,keil,iar,platformio,embedded,compile-flags</Tags>
-    <Categories>Other,Programming Languages</Categories>
+    <Identity Language="en-US" Id="compiledb" Version="0.1.0" Publisher="MohamedHakeem" />
+    <DisplayName>CompileDB</DisplayName>
+    <Description xml:space="preserve">Generate compile_commands.json for embedded projects — Keil .uvprojx, IAR .ewp, PlatformIO, STM32CubeIDE/e2studio .cproject, Makefile, CMake — so clangd gets real compile flags, with multi-config switching and a projects panel.</Description>
+    <Tags>compile_commands,clangd,keil,iar,platformio,stm32,cubeide,e2studio,renesas,makefile,cmake,embedded</Tags>
+    <Categories>Programming Languages,Other</Categories>
     <GalleryFlags>Public</GalleryFlags>
     <Properties>
       <Property Id="Microsoft.VisualStudio.Code.Engine" Value="^1.85.0" />
-      <Property Id="Microsoft.VisualStudio.Code.ExtensionDependencies" Value="" />
-      <Property Id="Microsoft.VisualStudio.Code.ExtensionPack" Value="" />
       <Property Id="Microsoft.VisualStudio.Code.ExtensionKind" Value="workspace" />
-      <Property Id="Microsoft.VisualStudio.Code.LocalizedLanguages" Value="" />
     </Properties>
   </Metadata>
-  <Installation>
-    <InstallationTarget Id="Microsoft.VisualStudio.Code" />
-  </Installation>
+  <Installation><InstallationTarget Id="Microsoft.VisualStudio.Code" /></Installation>
   <Dependencies />
   <Assets>
-    <Asset Type="Microsoft.VisualStudio.Code.Manifest" Path="extension.vsixmanifest" Addressable="true" />
-  </Asset>
+    <Asset Type="Microsoft.VisualStudio.Code.Manifest" Path="extension/package.json" Addressable="true" />
+    <Asset Type="Microsoft.VisualStudio.Services.Content.Details" Path="extension/README.md" Addressable="true" />
+    <Asset Type="Microsoft.VisualStudio.Services.Content.License" Path="extension/LICENSE" Addressable="true" />
+    <Asset Type="Microsoft.VisualStudio.Services.Icons.Default" Path="extension/icon.png" Addressable="true" />
+  </Assets>
 </PackageManifest>

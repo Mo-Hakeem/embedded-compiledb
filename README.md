@@ -1,4 +1,4 @@
-# Embedded CompileDB — compile_commands.json Onboarding
+# CompileDB — compile_commands.json for Embedded
 
 Generates `compile_commands.json` for embedded projects that don't use CMake,
 so [clangd](https://clangd.llvm.org/) gets real compile flags for goto-def,
