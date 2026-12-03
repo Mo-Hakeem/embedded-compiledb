@@ -450,27 +450,59 @@ export function parseMakeDryRunOutput(stdout: string, initialDir: string, extra:
   return [...byFile.values()];
 }
 
+export function extractMakefileTargets(makePath: string): string[] {
+  let text = '';
+  try { text = fs.readFileSync(makePath, 'utf8'); } catch { return []; }
+  const skip = new Set(['help', 'clean', 'distclean', 'mrproper', 'install', 'uninstall', 'flash', 'erase', 'reset', 'debug', 'test', 'check', 'format', 'lint', 'docs', 'info', 'list', 'all-clean']);
+  const found: string[] = [];
+  const seen = new Set<string>();
+  const defGoalM = /^\s*\.DEFAULT_GOAL\s*[:?]?=\s*([^\s#]+)/m.exec(text);
+  const defGoal = defGoalM?.[1];
+  for (const m of text.matchAll(/^([A-Za-z0-9_.-]+)\s*:(?!=)/gm)) {
+    const t = m[1];
+    if (t.startsWith('.') || t.includes('%') || skip.has(t.toLowerCase()) || t === defGoal) continue;
+    if (!seen.has(t)) { seen.add(t); found.push(t); }
+  }
+  // Prioritize common build target names first, then remaining file-order targets
+  const priority = ['all', 'build', 'default', 'app', 'firmware', 'elf', 'hex', 'bin', 'release', 'debug'];
+  found.sort((a, b) => {
+    const ia = priority.indexOf(a.toLowerCase());
+    const ib = priority.indexOf(b.toLowerCase());
+    if (ia !== -1 && ib !== -1) return ia - ib;
+    if (ia !== -1) return -1;
+    if (ib !== -1) return 1;
+    return 0;
+  });
+  return found.slice(0, 4);
+}
+
 export function traceMakefile(
   cwd: string,
   command = 'make',
   args: string[] = [],
   extra: string[] = []
-): { entries: CompileDbEntry[]; error?: string } {
-  let res = cp.spawnSync(command, ['-n', '-B', '-w', ...args], {
+): { entries: CompileDbEntry[]; error?: string; exitCode?: number | null; stdoutLines?: number; cmdLine?: string } {
+  const fullArgs = ['-n', '-B', '-w', ...args];
+  let cmdLine = `${command} ${fullArgs.join(' ')}`;
+  let res = cp.spawnSync(command, fullArgs, {
     cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, shell: false,
   });
   if (res.status !== 0 && /unknown|invalid|unrecognized/i.test(res.stderr || '') && /-w/.test(res.stderr || '')) {
-    res = cp.spawnSync(command, ['-n', '-B', ...args], {
+    const fallbackArgs = ['-n', '-B', ...args];
+    cmdLine = `${command} ${fallbackArgs.join(' ')}`;
+    res = cp.spawnSync(command, fallbackArgs, {
       cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, shell: false,
     });
   }
-  const entries = parseMakeDryRunOutput(res.stdout || '', cwd, extra);
-  if (entries.length > 0) return { entries };
-  if (res.error) return { entries: [], error: res.error.message };
+  const stdout = res.stdout || '';
+  const stdoutLines = stdout ? stdout.split(/\r?\n/).length : 0;
+  const entries = parseMakeDryRunOutput(stdout, cwd, extra);
+  if (entries.length > 0) return { entries, exitCode: res.status, stdoutLines, cmdLine };
+  if (res.error) return { entries: [], error: res.error.message, exitCode: res.status, stdoutLines, cmdLine };
   if (res.status !== 0) {
-    return { entries: [], error: (res.stderr || res.stdout || `exit code ${res.status}`).trim() };
+    return { entries: [], error: (res.stderr || stdout || `exit code ${res.status}`).trim(), exitCode: res.status, stdoutLines, cmdLine };
   }
-  return { entries: [] };
+  return { entries: [], exitCode: res.status, stdoutLines, cmdLine };
 }
 
 // ---------- CMake / existing ----------

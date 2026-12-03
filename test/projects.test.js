@@ -153,3 +153,13 @@ test('findProjectFiles: deep subfolder Makefiles and .mk deduplication', async (
   assert.strictEqual(found.makefiles.length, 1);
   assert.ok(found.makefiles[0].endsWith('Makefile'));
 });
+
+test('extractMakefileTargets: skips help/clean and prioritizes build targets', async () => {
+  const { extractMakefileTargets } = await import('../out/projects.js');
+  const os = require('os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mktargets-'));
+  const mk = path.join(dir, 'Makefile');
+  fs.writeFileSync(mk, '.DEFAULT_GOAL := help\n.PHONY: help clean\nhelp:\n\t@echo help\nclean:\n\trm -rf build\nfirmware:\n\tgcc -c a.c\nall:\n\tgcc -c b.c\n');
+  const targets = extractMakefileTargets(mk);
+  assert.deepStrictEqual(targets, ['all', 'firmware']);
+});

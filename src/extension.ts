@@ -2,9 +2,15 @@ import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
 import {
-  CompileDbConfig, findCmakeDb, findProjectFiles, parseCproject,
+  CompileDbConfig, extractMakefileTargets, findCmakeDb, findProjectFiles, parseCproject,
   parseEwp, parseMakefile, parsePlatformIO, parseUvprojx, sanitize, traceMakefile, writeDb,
 } from './projects';
+
+let outLog: vscode.OutputChannel;
+function log(msg: string): void {
+  const ts = new Date().toISOString().slice(11, 23);
+  outLog?.appendLine(`[${ts}] ${msg}`);
+}
 
 interface CustomPreset {
   name: string;
@@ -133,27 +139,35 @@ function resolveMakefileConfig(
   try {
     const staticCfgs = parseMakefile(mk, mkDir, compiler, extra);
     if (staticCfgs.some((c) => c.entries.length > 0)) {
+      log(`Makefile static parse OK: ${mk} -> ${staticCfgs[0].entries.length} entries`);
       return { configs: staticCfgs.map((c) => ({ ...c, name: label })) };
     }
-  } catch { /* fallback to dry-run trace */ }
+    log(`Makefile static parse found 0 entries: ${mk}`);
+  } catch (e) {
+    log(`Makefile static parse error (${mk}): ${String(e)}`);
+  }
   if (!allowAutoTrace) return { configs: [] };
 
-  let traced = traceMakefile(mkDir, 'make', [], extra);
-  if (!traced.entries.length) {
-    const tracedAll = traceMakefile(mkDir, 'make', ['all'], extra);
-    if (tracedAll.entries.length) traced = tracedAll;
-    else if (!traced.error) traced.error = tracedAll.error;
+  const candidates: string[][] = [[]];
+  for (const t of extractMakefileTargets(mk)) candidates.push([t]);
+  let lastError: string | undefined;
+
+  for (const args of candidates) {
+    const traced = traceMakefile(mkDir, 'make', args, extra);
+    log(`traceMakefile cwd="${mkDir}" cmd="${traced.cmdLine}" exit=${traced.exitCode} stdoutLines=${traced.stdoutLines} entries=${traced.entries.length}${traced.error ? ' err=' + traced.error.slice(0, 160) : ''}`);
+    if (traced.entries.length) {
+      return { configs: [{ name: label, source: mk, kind: 'make', entries: traced.entries }] };
+    }
+    if (traced.error && !lastError) lastError = traced.error;
   }
-  if (traced.entries.length) {
-    return { configs: [{ name: label, source: mk, kind: 'make', entries: traced.entries }] };
-  }
-  return { configs: [], error: traced.error };
+  return { configs: [], error: lastError };
 }
 
 async function generate(clickedUri?: vscode.Uri): Promise<void> {
   const root = wsRoot();
   if (!root) { vscode.window.showWarningMessage('CompileDB: no workspace folder'); return; }
   const [compiler, extra] = compilerAndExtra();
+  log(`--- generate() start root="${root}" compiler="${compiler}" clicked="${clickedUri?.fsPath ?? ''}" ---`);
 
   // If invoked via Explorer right-click on a specific Makefile/.mk, run in that file's directory
   if (clickedUri && fs.existsSync(clickedUri.fsPath) && fs.statSync(clickedUri.fsPath).isFile()) {
@@ -184,13 +198,20 @@ async function generate(clickedUri?: vscode.Uri): Promise<void> {
           await addPresetTemplate(root, args, label, relDir ? `\${workspaceFolder}/${relDir}` : '${workspaceFolder}');
         }
       } else {
-        vscode.window.showWarningMessage(`CompileDB: make -n -B in ${mkDir} found 0 compile commands${traced.error ? ' — ' + traced.error.slice(0, 200) : ''}`);
+        log(`Right-click trace failed in "${mkDir}": ${traced.error ?? '0 entries'}`);
+        const act = await vscode.window.showWarningMessage(
+          `CompileDB: make -n -B in ${mkDir} found 0 compile commands${traced.error ? ' — ' + traced.error.slice(0, 200) : ''}`,
+          'Show Output'
+        );
+        if (act === 'Show Output') outLog.show(true);
       }
       return;
     }
   }
 
   const found = findProjectFiles(root);
+  log(`Discovered: uvprojx=${found.uvprojx.length} ewp=${found.ewp.length} pio=${found.pio.length} cproject=${found.cproject.length} makefiles=${found.makefiles.length}`);
+  if (found.makefiles.length) log(`Makefiles: ${found.makefiles.join(', ')}`);
   const configs: CompileDbConfig[] = [];
 
   for (const f of found.uvprojx) {
@@ -525,6 +546,8 @@ async function showPanel(): Promise<void> {
 export function activate(context: vscode.ExtensionContext) {
   extContext = context;
   contextGlobalState = context.globalState;
+  outLog = vscode.window.createOutputChannel('CompileDB');
+  context.subscriptions.push(outLog);
   statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 50);
   statusBar.command = 'compiledb.switchConfig';
   context.subscriptions.push(statusBar);
