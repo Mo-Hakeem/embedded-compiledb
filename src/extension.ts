@@ -3,8 +3,49 @@ import * as fs from 'fs';
 import * as path from 'path';
 import {
   CompileDbConfig, findCmakeDb, findProjectFiles, parseCproject,
-  parseEwp, parseMakefile, parsePlatformIO, parseUvprojx, sanitize, writeDb,
+  parseEwp, parseMakefile, parsePlatformIO, parseUvprojx, sanitize, traceMakefile, writeDb,
 } from './projects';
+
+interface CustomPreset {
+  name: string;
+  type?: 'makefile' | 'custom';
+  workingDirectory?: string;
+  command?: string;
+  args?: string[];
+}
+
+function getPresets(root: string): CustomPreset[] {
+  const cfg = vscode.workspace.getConfiguration('compiledb');
+  const a = cfg.get<CustomPreset[]>('configurations', []);
+  if (a.length) return a;
+  return vscode.workspace.getConfiguration('embeddedCompiledb').get<CustomPreset[]>('configurations', []);
+}
+
+function resolveWsPath(p: string | undefined, root: string): string {
+  const raw = (p || '${workspaceFolder}').replace(/\$\{workspaceFolder\}/g, root);
+  return path.isAbsolute(raw) ? raw : path.join(root, raw);
+}
+
+async function addPresetTemplate(root: string, initialArgs: string[] = ['all', 'TARGET=my_target', 'BUILD=debug'], presetName = 'Target - Debug'): Promise<void> {
+  const cfg = vscode.workspace.getConfiguration('compiledb');
+  const existing = cfg.get<CustomPreset[]>('configurations', []);
+  const next: CustomPreset[] = [
+    ...existing,
+    {
+      name: presetName,
+      type: 'makefile',
+      workingDirectory: '${workspaceFolder}',
+      command: 'make',
+      args: initialArgs,
+    },
+  ];
+  await cfg.update('configurations', next, vscode.ConfigurationTarget.Workspace);
+  const settingsUri = vscode.Uri.file(path.join(root, '.vscode', 'settings.json'));
+  if (fs.existsSync(settingsUri.fsPath)) {
+    const doc = await vscode.workspace.openTextDocument(settingsUri);
+    await vscode.window.showTextDocument(doc);
+  }
+}
 
 let statusBar: vscode.StatusBarItem;
 const STATE_KEY = 'compiledb.activeConfig';
@@ -77,9 +118,34 @@ async function generate(): Promise<void> {
     configs.push(...parseCproject(xml, dir, root, compiler, extra)
       .map((c) => ({ ...c, source: f })));
   }
+  const presets = getPresets(root);
+  const presetErrors: string[] = [];
+  for (const p of presets) {
+    if (!p?.name) continue;
+    const cwd = resolveWsPath(p.workingDirectory, root);
+    const cmd = p.command || 'make';
+    const args = Array.isArray(p.args) ? p.args : [];
+    const traced = traceMakefile(cwd, cmd, args, extra);
+    if (traced.entries.length) {
+      configs.push({ name: p.name, source: path.join(cwd, 'Makefile'), kind: 'make', entries: traced.entries });
+    } else if (traced.error) {
+      presetErrors.push(`${p.name}: ${traced.error.slice(0, 120)}`);
+    }
+  }
+
   for (const mk of found.makefiles) {
+    const mkDir = path.dirname(mk);
     try {
-      configs.push(...parseMakefile(mk, path.dirname(mk), compiler, extra));
+      const staticCfgs = parseMakefile(mk, mkDir, compiler, extra);
+      if (staticCfgs.some((c) => c.entries.length > 0)) {
+        configs.push(...staticCfgs);
+      } else if (!presets.length) {
+        const traced = traceMakefile(mkDir, 'make', [], extra);
+        if (traced.entries.length) {
+          const label = mkDir === root ? 'make' : `make:${path.basename(mkDir)}`;
+          configs.push({ name: label, source: mk, kind: 'make', entries: traced.entries });
+        }
+      }
     } catch { /* unparsable makefile */ }
   }
   for (const db of findCmakeDb(root)) {
@@ -94,9 +160,53 @@ async function generate(): Promise<void> {
 
   const usable = configs.filter((c) => c.entries.length > 0);
   if (!usable.length) {
+    if (found.makefiles.length > 0) {
+      const detail = presetErrors.length ? ` (${presetErrors[0]})` : '';
+      const pick = await vscode.window.showInformationMessage(
+        `CompileDB: Found Makefile(s) but could not extract compile commands${detail}. Run 'make -n -B' with custom args or add a preset in settings.json?`,
+        'Run make with args...',
+        'Add Preset to settings.json'
+      );
+      if (pick === 'Add Preset to settings.json') {
+        await addPresetTemplate(root);
+      } else if (pick === 'Run make with args...') {
+        const rawArgs = await vscode.window.showInputBox({
+          prompt: 'Enter make arguments (e.g. all TARGET=mcu_a BUILD=debug)',
+          placeHolder: 'all TARGET=... BUILD=debug',
+        });
+        if (rawArgs !== undefined) {
+          const args = rawArgs.trim() ? rawArgs.trim().split(/\s+/) : [];
+          const mkDir = path.dirname(found.makefiles[0]);
+          const traced = traceMakefile(mkDir, 'make', args, extra);
+          if (traced.entries.length) {
+            const name = args.length ? `make (${args.join(' ')})` : 'make';
+            const save = await vscode.window.showInformationMessage(
+              `CompileDB: Traced ${traced.entries.length} entries. Save as preset in settings.json?`,
+              'Save Preset', 'Just Use Once'
+            );
+            if (save === 'Save Preset') {
+              await addPresetTemplate(root, args, name);
+              await generate();
+              return;
+            }
+            const store = storeDir(root);
+            cleanLegacyRoot(root);
+            const file = writeDb(store, traced.entries, '');
+            const rootDb = path.join(root, 'compile_commands.json');
+            fs.copyFileSync(file, rootDb);
+            await contextGlobalState.update(STATE_KEY, name);
+            updateStatus(name);
+            vscode.window.showInformationMessage(`CompileDB: wrote ${traced.entries.length} entries → ${rootDb}`);
+          } else {
+            vscode.window.showWarningMessage(`CompileDB: make -n -B found 0 compile commands${traced.error ? ' — ' + traced.error.slice(0, 200) : ''}`);
+          }
+        }
+      }
+      return;
+    }
     const hints = configs.length
       ? 'project files found but no compilable entries (PlatformIO envs not built yet? run `pio run -t compiledb`)'
-      : 'no .uvprojx/.ewp/platformio.ini/CMake build DB found';
+      : 'no .uvprojx/.ewp/platformio.ini/Makefile/CMake build DB found';
     vscode.window.showInformationMessage(`CompileDB: ${hints}`);
     return;
   }

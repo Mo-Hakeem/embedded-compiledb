@@ -83,3 +83,41 @@ test('parseMakefile: CubeMX-style C_SOURCES/C_DEFS/C_INCLUDES', async () => {
   assert.ok(cfgs[0].entries[0].arguments.includes('-DUSE_HAL_DRIVER'));
   assert.ok(cfgs[0].entries[0].arguments.some((a) => a.includes('STM32F4xx_HAL_Driver/Inc')));
 });
+
+test('parseMakefile: +=, $(VAR) expansion, include .mk, and CFLAGS', async () => {
+  const { parseMakefile } = await import('../out/projects.js');
+  const os = require('os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mk2-'));
+  fs.mkdirSync(path.join(dir, 'app'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'app', 'main.c'), '');
+  fs.writeFileSync(path.join(dir, 'app', 'drv.cpp'), '');
+  fs.writeFileSync(path.join(dir, 'sub.mk'), 'SRC += $(APP_DIR)/drv.cpp\nCFLAGS += -DSUB_MK -Iapp\n');
+  const mk = path.join(dir, 'Makefile');
+  fs.writeFileSync(mk, 'APP_DIR := app\nSRC = $(APP_DIR)/main.c\ninclude sub.mk\n');
+  const cfgs = parseMakefile(mk, dir, 'arm-none-eabi-gcc', []);
+  assert.strictEqual(cfgs.length, 1);
+  assert.strictEqual(cfgs[0].entries.length, 2);
+  assert.ok(cfgs[0].entries[0].arguments.includes('-DSUB_MK'));
+});
+
+test('parseMakeDryRunOutput: recursive Entering/Leaving directory and compiler parsing', async () => {
+  const { parseMakeDryRunOutput } = await import('../out/projects.js');
+  const os = require('os');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mktrace-'));
+  const sub = path.join(root, 'hal');
+  const stdout = [
+    `arm-none-eabi-gcc -c -DAPP=1 -DMSG="hello world" -Iinc src/main.c -o build/main.o`,
+    `make[1]: Entering directory '${sub}'`,
+    `arm-none-eabi-g++ -c -DHAL=1 -I. uart.cpp -o uart.o`,
+    `arm-none-eabi-ar rcs libhal.a uart.o`,
+    `make[1]: Leaving directory '${sub}'`,
+    `arm-none-eabi-objcopy -O ihex app.elf app.hex`,
+  ].join('\n');
+  const entries = parseMakeDryRunOutput(stdout, root, ['-mcpu=cortex-m4']);
+  assert.strictEqual(entries.length, 2);
+  assert.ok(entries[0].file.endsWith('src/main.c'));
+  assert.ok(entries[0].arguments.includes('-DMSG=hello world'));
+  assert.ok(entries[0].arguments.includes('-mcpu=cortex-m4'));
+  assert.ok(entries[1].directory.endsWith('hal'));
+  assert.ok(entries[1].file.endsWith('hal/uart.cpp'));
+});

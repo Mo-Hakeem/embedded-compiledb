@@ -2,7 +2,7 @@
   "name": "compiledb",
   "displayName": "CompileDB",
   "description": "Generate compile_commands.json for embedded projects — Keil, IAR, PlatformIO, STM32CubeIDE/e2studio (.cproject), Makefile, CMake — so clangd gets real flags, with multi-config switching.",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "publisher": "MohamedHakeem",
   "license": "MIT",
   "icon": "icon.png",
@@ -24,7 +24,7 @@
     ],
     "menus": {
       "explorer/context": [
-        { "command": "compiledb.generate", "when": "resourceExtname =~ /\\.(uvprojx|ewp|ini)$/", "group": "navigation" }
+        { "command": "compiledb.generate", "when": "resourceExtname =~ /\\.(uvprojx|ewp|ini|mk)$/ || resourceFilename =~ /^Makefile$/i", "group": "navigation" }
       ]
     },
     "configuration": {
@@ -40,6 +40,22 @@
           "items": { "type": "string" },
           "default": [],
           "description": "Extra flags appended to every generated entry (e.g. --target=arm-arm-none-eabi)"
+        },
+        "compiledb.configurations": {
+          "type": "array",
+          "default": [],
+          "description": "Custom build configuration presets (e.g. parameterized Makefiles requiring TARGET=... or BUILD=...)",
+          "items": {
+            "type": "object",
+            "required": ["name"],
+            "properties": {
+              "name": { "type": "string", "description": "Display name shown in the status-bar switcher" },
+              "type": { "type": "string", "enum": ["makefile", "custom"], "default": "makefile" },
+              "workingDirectory": { "type": "string", "default": "${workspaceFolder}" },
+              "command": { "type": "string", "default": "make" },
+              "args": { "type": "array", "items": { "type": "string" }, "default": [] }
+            }
+          }
         }
       }
     }

@@ -1,4 +1,5 @@
 // compile_commands.json generators for embedded project formats.
+import * as cp from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
 
@@ -220,39 +221,86 @@ function collectCDTSources(srcDirs: string[], projDir: string, workspaceRoot: st
   return out;
 }
 
-// ---------- GNU Make / STM32CubeMX Makefile ----------
+// ---------- GNU Make / STM32CubeMX / Parameterized Makefile ----------
+function collectMakeVars(text: string, projDir: string, depth = 0, vars = new Map<string, string>()): Map<string, string> {
+  const joined = text.replace(/\\\r?\n/g, ' ');
+  for (const rawLine of joined.split(/\r?\n/)) {
+    const line = rawLine.replace(/#.*$/, '').trim();
+    if (!line) continue;
+    if (depth < 2) {
+      const incM = /^-?include\s+(.+)$/.exec(line);
+      if (incM) {
+        for (const f of incM[1].trim().split(/\s+/)) {
+          if (f.includes('$(') || f.includes('${')) continue;
+          const incPath = path.isAbsolute(f) ? f : path.join(projDir, f);
+          try {
+            collectMakeVars(fs.readFileSync(incPath, 'utf8'), path.dirname(incPath), depth + 1, vars);
+          } catch { /* missing include */ }
+        }
+        continue;
+      }
+    }
+    const m = /^([A-Za-z_][\w]*)\s*(\+=|:=|\?=|=)\s*(.*)$/.exec(line);
+    if (!m) continue;
+    const [, name, op, val] = m;
+    if (op === '+=') {
+      const prev = vars.get(name) ?? '';
+      vars.set(name, prev ? `${prev} ${val.trim()}` : val.trim());
+    } else if (op === '?=') {
+      if (!vars.has(name)) vars.set(name, val.trim());
+    } else {
+      vars.set(name, val.trim());
+    }
+  }
+  return vars;
+}
+
+function expandMakeVars(expr: string, vars: Map<string, string>): string {
+  let cur = expr;
+  for (let pass = 0; pass < 4; pass++) {
+    const next = cur.replace(/\$\(([A-Za-z_][\w]*)\)|\$\{([A-Za-z_][\w]*)\}/g, (full, a, b) => {
+      const v = vars.get(a || b);
+      return v !== undefined ? v : full;
+    });
+    if (next === cur) break;
+    cur = next;
+  }
+  return cur;
+}
+
 export function parseMakefile(makePath: string, projDir: string,
                              compiler: string, extra: string[]): CompileDbConfig[] {
   const text = fs.readFileSync(makePath, 'utf8');
-  const vars = new Map<string, string>();
-  for (const m of text.matchAll(/^([A-Za-z_][\w]*)\s*[:+]?=\s*(.*)$/gm)) {
-    vars.set(m[1], m[2].trim());
-  }
+  const vars = collectMakeVars(text, projDir);
   const get = (...names: string[]): string => {
-    for (const n of names) { const v = vars.get(n); if (v) return v; }
-    return '';
+    const parts: string[] = [];
+    for (const n of names) {
+      const v = vars.get(n);
+      if (v) parts.push(expandMakeVars(v, vars));
+    }
+    return parts.join(' ');
   };
-  // C_SOURCES may use $(wildcard dir/*.c) or explicit lists / line continuations
-  let srcExpr = get('C_SOURCES', 'C_SRCS', 'SRC', 'SRCS', 'OBJS');
-  // join line-continued assignments crudely: matchAll already per-line; re-scan multiline
-  const mm = /^(?:C_SOURCES|C_SRCS|SRC|SRCS|OBJS)\s*[:+]?=\s*([\s\S]*?)(?=^[A-Za-z_][\w]*\s*[:+]?=|\n\S)/m.exec(text);
-  if (mm) srcExpr = mm[1];
+  const srcExpr = get('C_SOURCES', 'CXX_SOURCES', 'CPP_SOURCES', 'C_SRCS', 'SRC', 'SRCS', 'SOURCES', 'OBJS');
   const files = expandMakeSources(srcExpr, projDir);
   if (!files.length) return [];
-  const defs = get('C_DEFS', 'DEFS', 'CPPDEFS').split(/[;\s]+/).filter(Boolean)
-    .map((d) => d.replace(/^-D/i, ''));
-  const incs = get('C_INCLUDES', 'INCLUDES', 'C_INCS').split(/[;\s]+/).filter(Boolean)
-    .map((i) => i.replace(/^-I/i, ''));
-  const entries = files.map((f) => entryFor(f, projDir, compiler, defs, incs, extra));
+
+  const cflags = get('CFLAGS', 'CPPFLAGS', 'CXXFLAGS').split(/\s+/).filter(Boolean);
+  const defs = [
+    ...get('C_DEFS', 'DEFS', 'CPPDEFS').split(/[;\s]+/).filter(Boolean).map((d) => d.replace(/^-D/i, '')),
+    ...cflags.filter((f) => f.startsWith('-D') && f.length > 2).map((f) => f.slice(2)),
+  ];
+  const incs = [
+    ...get('C_INCLUDES', 'INCLUDES', 'C_INCS').split(/[;\s]+/).filter(Boolean).map((i) => i.replace(/^-I/i, '')),
+    ...cflags.filter((f) => f.startsWith('-I') && f.length > 2).map((f) => f.slice(2)),
+  ];
+  const entries = files.map((f) => entryFor(f, projDir, compiler, [...new Set(defs)], [...new Set(incs)], extra));
   return [{ name: 'make', source: makePath, kind: 'make', entries }];
 }
 
 function expandMakeSources(expr: string, projDir: string): string[] {
   const out: string[] = [];
-  // $(wildcard path/*.c) expansions
   for (const wm of expr.matchAll(/\$\(wildcard\s+([^)]+)\)/g)) {
     const pat = wm[1].trim();
-    // naive glob: dir/*.ext
     const gm = /^(.*)[\\/]\*\.(c|cc|cpp|cxx|s|S)$/i.exec(pat);
     if (!gm) continue;
     const dir = path.join(projDir, gm[1]);
@@ -263,15 +311,151 @@ function expandMakeSources(expr: string, projDir: string): string[] {
       }
     } catch { /* dir missing */ }
   }
-  // explicit paths (strip $(VAR) refs and flags)
   for (const tok of expr.split(/[\s\\]+/)) {
     const t = tok.replace(/\$\([^)]*\)/g, '').replace(/^['"]|['"]$/g, '');
     if (/\.(c|cc|cpp|cxx)$/i.test(t)) {
       const p = path.isAbsolute(t) ? t : path.join(projDir, t);
       if (fs.existsSync(p)) out.push(p);
+    } else if (/\.o$/i.test(t)) {
+      const stem = t.slice(0, -2);
+      for (const ext of ['.c', '.cpp', '.cc', '.cxx']) {
+        const p = path.isAbsolute(stem + ext) ? (stem + ext) : path.join(projDir, stem + ext);
+        if (fs.existsSync(p)) { out.push(p); break; }
+      }
     }
   }
   return [...new Set(out)];
+}
+
+function splitShellCommands(line: string): string[] {
+  const cmds: string[] = [];
+  let cur = '';
+  let q: string | null = null;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (q) {
+      cur += ch;
+      if (ch === q && line[i - 1] !== '\\') q = null;
+    } else if (ch === '"' || ch === "'") {
+      q = ch;
+      cur += ch;
+    } else if (ch === ';') {
+      if (cur.trim()) cmds.push(cur.trim());
+      cur = '';
+    } else if (ch === '&' && line[i + 1] === '&') {
+      if (cur.trim()) cmds.push(cur.trim());
+      cur = '';
+      i++;
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur.trim()) cmds.push(cur.trim());
+  return cmds;
+}
+
+function tokenizeCmd(cmd: string): string[] {
+  const out: string[] = [];
+  let cur = '';
+  let q: string | null = null;
+  for (let i = 0; i < cmd.length; i++) {
+    const ch = cmd[i];
+    if (q) {
+      if (ch === q && cmd[i - 1] !== '\\') q = null;
+      else cur += ch;
+    } else if (ch === '"' || ch === "'") {
+      q = ch;
+    } else if (/\s/.test(ch)) {
+      if (cur) { out.push(cur); cur = ''; }
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur) out.push(cur);
+  return out;
+}
+
+function isCompilerExe(tok: string): boolean {
+  const base = path.basename(tok).replace(/\.exe$/i, '').toLowerCase();
+  if (/^(ar|ld|objcopy|objdump|size|nm|strip|ranlib|rm|echo|mkdir|cp|mv|python|python3)$/.test(base)) return false;
+  return /(?:^|-)(?:gcc|g\+\+|clang|clang\+\+|cc|c\+\+|armclang|iccarm|iccrx|ccrx|cl)$/.test(base);
+}
+
+export function parseMakeDryRunOutput(stdout: string, initialDir: string, extra: string[]): CompileDbEntry[] {
+  const dirStack: string[] = [path.resolve(initialDir)];
+  const byFile = new Map<string, CompileDbEntry>();
+  const joined = stdout.replace(/\\\r?\n/g, ' ');
+
+  for (const rawLine of joined.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const enterM = /^make(?:\[\d+\])?:\s+Entering directory\s+[`']([^'`]+)['"]/.exec(line);
+    if (enterM) { dirStack.push(path.resolve(enterM[1])); continue; }
+    const leaveM = /^make(?:\[\d+\])?:\s+Leaving directory\s+[`']([^'`]+)['"]/.exec(line);
+    if (leaveM) { if (dirStack.length > 1) dirStack.pop(); continue; }
+
+    const curDir = dirStack[dirStack.length - 1];
+    for (const cmd of splitShellCommands(line)) {
+      let tokens = tokenizeCmd(cmd);
+      if (!tokens.length || !isCompilerExe(tokens[0])) continue;
+
+      // Expand @response files if present
+      const expanded: string[] = [];
+      for (const t of tokens) {
+        if (t.startsWith('@') && t.length > 1) {
+          const rsp = path.isAbsolute(t.slice(1)) ? t.slice(1) : path.join(curDir, t.slice(1));
+          try {
+            expanded.push(...tokenizeCmd(fs.readFileSync(rsp, 'utf8').replace(/\r?\n/g, ' ')));
+            continue;
+          } catch { /* keep literal @arg */ }
+        }
+        expanded.push(t);
+      }
+      tokens = expanded;
+
+      const skipNext = new Set(['-o', '-MF', '-MT', '-MQ', '-I', '-isystem', '-include', '-imacros', '-x', '-T', '-L']);
+      const sources: string[] = [];
+      for (let i = 1; i < tokens.length; i++) {
+        const t = tokens[i];
+        if (skipNext.has(t)) { i++; continue; }
+        if (!t.startsWith('-') && /\.(c|cc|cpp|cxx)$/i.test(t)) {
+          sources.push(t);
+        }
+      }
+      if (!sources.length) continue;
+
+      const dirNorm = curDir.replace(/\\/g, '/');
+      const argsNorm = [...tokens, ...extra];
+      for (const src of sources) {
+        const abs = (path.isAbsolute(src) ? src : path.resolve(curDir, src)).replace(/\\/g, '/');
+        byFile.set(abs, { directory: dirNorm, file: abs, arguments: argsNorm });
+      }
+    }
+  }
+  return [...byFile.values()];
+}
+
+export function traceMakefile(
+  cwd: string,
+  command = 'make',
+  args: string[] = [],
+  extra: string[] = []
+): { entries: CompileDbEntry[]; error?: string } {
+  let res = cp.spawnSync(command, ['-n', '-B', '-w', ...args], {
+    cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, shell: false,
+  });
+  if (res.status !== 0 && /unknown|invalid|unrecognized/i.test(res.stderr || '') && /-w/.test(res.stderr || '')) {
+    res = cp.spawnSync(command, ['-n', '-B', ...args], {
+      cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, shell: false,
+    });
+  }
+  const entries = parseMakeDryRunOutput(res.stdout || '', cwd, extra);
+  if (entries.length > 0) return { entries };
+  if (res.error) return { entries: [], error: res.error.message };
+  if (res.status !== 0) {
+    return { entries: [], error: (res.stderr || res.stdout || `exit code ${res.status}`).trim() };
+  }
+  return { entries: [] };
 }
 
 // ---------- CMake / existing ----------
