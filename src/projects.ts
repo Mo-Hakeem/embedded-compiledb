@@ -290,8 +290,8 @@ export function parseMakefile(makePath: string, projDir: string,
     ...cflags.filter((f) => f.startsWith('-D') && f.length > 2).map((f) => f.slice(2)),
   ];
   const incs = [
-    ...get('C_INCLUDES', 'INCLUDES', 'C_INCS').split(/[;\s]+/).filter(Boolean).map((i) => i.replace(/^-I/i, '')),
-    ...cflags.filter((f) => f.startsWith('-I') && f.length > 2).map((f) => f.slice(2)),
+    ...get('C_INCLUDES', 'INCLUDES', 'C_INCS').split(/[;,\s]+/).filter(Boolean).map((i) => i.replace(/^-I/i, '')),
+    ...cflags.filter((f) => f.startsWith('-I') && f.length > 2).flatMap((f) => f.slice(2).split(',').filter(Boolean)),
   ];
   const entries = files.map((f) => entryFor(f, projDir, compiler, [...new Set(defs)], [...new Set(incs)], extra));
   return [{ name: 'make', source: makePath, kind: 'make', entries }];
@@ -425,7 +425,22 @@ export function parseMakeDryRunOutput(stdout: string, initialDir: string, extra:
       if (!sources.length) continue;
 
       const dirNorm = curDir.replace(/\\/g, '/');
-      const argsNorm = [...tokens, ...extra];
+      // Split malformed comma-joined -I flags (e.g. -Ipath1,../include) unless literal path exists
+      const normalizedTokens: string[] = [];
+      for (const t of tokens) {
+        if (t.startsWith('-I') && t.length > 2 && t.includes(',')) {
+          const rest = t.slice(2);
+          const literal = path.isAbsolute(rest) ? rest : path.resolve(curDir, rest);
+          if (!fs.existsSync(literal)) {
+            for (const part of rest.split(',')) {
+              if (part.trim()) normalizedTokens.push('-I' + part.trim());
+            }
+            continue;
+          }
+        }
+        normalizedTokens.push(t);
+      }
+      const argsNorm = [...normalizedTokens, ...extra];
       for (const src of sources) {
         const abs = (path.isAbsolute(src) ? src : path.resolve(curDir, src)).replace(/\\/g, '/');
         byFile.set(abs, { directory: dirNorm, file: abs, arguments: argsNorm });
@@ -477,13 +492,13 @@ export function findProjectFiles(root: string): { uvprojx: string[]; ewp: string
   const uvprojx: string[] = []; const ewp: string[] = []; const pio: string[] = [];
   const cproject: string[] = []; const makefiles: string[] = [];
   const walk = (dir: string, depth: number) => {
-    if (depth > 4) return;
+    if (depth > 6) return;
     let ents: fs.Dirent[];
     try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
     for (const e of ents) {
       const p = path.join(dir, e.name);
       if (e.isDirectory()) {
-        if (e.name === 'node_modules' || e.name.startsWith('.')) continue;
+        if (e.name === 'node_modules' || e.name.startsWith('.') || /^(build|out|dist|vsix_stage)$/i.test(e.name)) continue;
         walk(p, depth + 1);
         continue;
       }
@@ -496,7 +511,10 @@ export function findProjectFiles(root: string): { uvprojx: string[]; ewp: string
     }
   };
   walk(root, 0);
-  return { uvprojx, ewp, pio, cproject, makefiles };
+  // Prefer actual Makefiles over .mk fragments when both exist in the same directory
+  const mkDirs = new Set(makefiles.filter((m) => /^makefile/i.test(path.basename(m))).map((m) => path.dirname(m)));
+  const filteredMake = makefiles.filter((m) => /^makefile/i.test(path.basename(m)) || !mkDirs.has(path.dirname(m)));
+  return { uvprojx, ewp, pio, cproject, makefiles: filteredMake };
 }
 
 export function writeDb(dir: string, entries: CompileDbEntry[], suffix = ''): string {

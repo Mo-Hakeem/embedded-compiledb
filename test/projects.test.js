@@ -121,3 +121,35 @@ test('parseMakeDryRunOutput: recursive Entering/Leaving directory and compiler p
   assert.ok(entries[1].directory.endsWith('hal'));
   assert.ok(entries[1].file.endsWith('hal/uart.cpp'));
 });
+
+test('parseMakeDryRunOutput & parseMakefile: split comma-joined -I flags', async () => {
+  const { parseMakeDryRunOutput, parseMakefile } = await import('../out/projects.js');
+  const os = require('os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mkinc-'));
+  fs.writeFileSync(path.join(dir, 'main.c'), '');
+  const mk = path.join(dir, 'Makefile');
+  fs.writeFileSync(mk, 'C_INCLUDES = inc,../shared\nC_SOURCES = main.c\n');
+  const cfgs = parseMakefile(mk, dir, 'arm-none-eabi-gcc', []);
+  const args = cfgs[0].entries[0].arguments;
+  assert.ok(args.some((a) => a.endsWith('/inc') && a.startsWith('-I')));
+  assert.ok(args.some((a) => a.endsWith('/shared') && a.startsWith('-I')));
+  assert.ok(!args.some((a) => a.includes(',')));
+
+  const traced = parseMakeDryRunOutput('gcc -c -Iinc,../shared main.c -o main.o', dir, []);
+  assert.strictEqual(traced.length, 1);
+  assert.ok(traced[0].arguments.includes('-Iinc'));
+  assert.ok(traced[0].arguments.includes('-I../shared'));
+});
+
+test('findProjectFiles: deep subfolder Makefiles and .mk deduplication', async () => {
+  const { findProjectFiles } = await import('../out/projects.js');
+  const os = require('os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mkdeep-'));
+  const deep = path.join(dir, 'apps', 'cpd', 'sub', 'v1');
+  fs.mkdirSync(deep, { recursive: true });
+  fs.writeFileSync(path.join(deep, 'Makefile'), 'all:\n');
+  fs.writeFileSync(path.join(deep, 'rules.mk'), 'SRC += a.c\n');
+  const found = findProjectFiles(dir);
+  assert.strictEqual(found.makefiles.length, 1);
+  assert.ok(found.makefiles[0].endsWith('Makefile'));
+});

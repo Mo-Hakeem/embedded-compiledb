@@ -26,7 +26,12 @@ function resolveWsPath(p: string | undefined, root: string): string {
   return path.isAbsolute(raw) ? raw : path.join(root, raw);
 }
 
-async function addPresetTemplate(root: string, initialArgs: string[] = ['all', 'TARGET=my_target', 'BUILD=debug'], presetName = 'Target - Debug'): Promise<void> {
+async function addPresetTemplate(
+  root: string,
+  initialArgs: string[] = ['all', 'TARGET=my_target', 'BUILD=debug'],
+  presetName = 'Target - Debug',
+  workingDirectory = '${workspaceFolder}'
+): Promise<void> {
   const cfg = vscode.workspace.getConfiguration('compiledb');
   const existing = cfg.get<CustomPreset[]>('configurations', []);
   const next: CustomPreset[] = [
@@ -34,7 +39,7 @@ async function addPresetTemplate(root: string, initialArgs: string[] = ['all', '
     {
       name: presetName,
       type: 'makefile',
-      workingDirectory: '${workspaceFolder}',
+      workingDirectory,
       command: 'make',
       args: initialArgs,
     },
@@ -90,10 +95,101 @@ function cleanLegacyRoot(root: string): void {
   }
 }
 
-async function generate(): Promise<void> {
+async function registerSingleConfig(root: string, c: CompileDbConfig): Promise<void> {
+  const store = storeDir(root);
+  const existing = readManifest(store);
+  const others = (existing?.configs ?? []).filter((x) => x.name !== c.name);
+  const suffix = others.length > 0 ? '.' + sanitize(c.name) : '';
+  const writtenFile = writeDb(store, c.entries, suffix);
+  const rootDb = path.join(root, 'compile_commands.json');
+  fs.copyFileSync(writtenFile, rootDb);
+  const manifest: Manifest = {
+    active: c.name,
+    configs: [
+      ...others,
+      { name: c.name, kind: c.kind, source: c.source, file: path.basename(writtenFile), entries: c.entries.length },
+    ],
+  };
+  fs.writeFileSync(path.join(store, 'compiledb.manifest.json'), JSON.stringify(manifest, null, 2) + '\n', 'utf8');
+  await contextGlobalState.update(STATE_KEY, c.name);
+  updateStatus(c.name);
+  vscode.window.showInformationMessage(`CompileDB: ${c.name} (${c.entries.length} entries) → ${rootDb}`);
+}
+
+function makeLabel(mkPath: string, root: string): string {
+  const rel = path.relative(root, path.dirname(mkPath)).replace(/\\/g, '/');
+  return (!rel || rel === '.') ? 'make' : `make:${rel}`;
+}
+
+function resolveMakefileConfig(
+  mk: string,
+  root: string,
+  compiler: string,
+  extra: string[],
+  allowAutoTrace = true
+): { configs: CompileDbConfig[]; error?: string } {
+  const mkDir = path.dirname(mk);
+  const label = makeLabel(mk, root);
+  try {
+    const staticCfgs = parseMakefile(mk, mkDir, compiler, extra);
+    if (staticCfgs.some((c) => c.entries.length > 0)) {
+      return { configs: staticCfgs.map((c) => ({ ...c, name: label })) };
+    }
+  } catch { /* fallback to dry-run trace */ }
+  if (!allowAutoTrace) return { configs: [] };
+
+  let traced = traceMakefile(mkDir, 'make', [], extra);
+  if (!traced.entries.length) {
+    const tracedAll = traceMakefile(mkDir, 'make', ['all'], extra);
+    if (tracedAll.entries.length) traced = tracedAll;
+    else if (!traced.error) traced.error = tracedAll.error;
+  }
+  if (traced.entries.length) {
+    return { configs: [{ name: label, source: mk, kind: 'make', entries: traced.entries }] };
+  }
+  return { configs: [], error: traced.error };
+}
+
+async function generate(clickedUri?: vscode.Uri): Promise<void> {
   const root = wsRoot();
   if (!root) { vscode.window.showWarningMessage('CompileDB: no workspace folder'); return; }
   const [compiler, extra] = compilerAndExtra();
+
+  // If invoked via Explorer right-click on a specific Makefile/.mk, run in that file's directory
+  if (clickedUri && fs.existsSync(clickedUri.fsPath) && fs.statSync(clickedUri.fsPath).isFile()) {
+    const targetPath = clickedUri.fsPath;
+    const base = path.basename(targetPath);
+    if (/^makefile$|^makefile\.|\.mk$/i.test(base)) {
+      const mkDir = path.dirname(targetPath);
+      const res = resolveMakefileConfig(targetPath, root, compiler, extra, true);
+      if (res.configs.length) {
+        await registerSingleConfig(root, res.configs[0]);
+        return;
+      }
+      const rawArgs = await vscode.window.showInputBox({
+        prompt: `Enter make arguments for ${path.relative(root, targetPath)} (e.g. all CONFIG=...)`,
+        placeHolder: 'all CONFIG=... TARGET=...',
+      });
+      if (rawArgs === undefined) return;
+      const args = rawArgs.trim() ? rawArgs.trim().split(/\s+/) : [];
+      const traced = traceMakefile(mkDir, 'make', args, extra);
+      if (traced.entries.length) {
+        const label = makeLabel(targetPath, root) + (args.length ? ` (${args.join(' ')})` : '');
+        await registerSingleConfig(root, { name: label, source: targetPath, kind: 'make', entries: traced.entries });
+        const save = await vscode.window.showInformationMessage(
+          `CompileDB: Save "${label}" as preset in settings.json?`, 'Save Preset', 'No'
+        );
+        if (save === 'Save Preset') {
+          const relDir = path.relative(root, mkDir).replace(/\\/g, '/');
+          await addPresetTemplate(root, args, label, relDir ? `\${workspaceFolder}/${relDir}` : '${workspaceFolder}');
+        }
+      } else {
+        vscode.window.showWarningMessage(`CompileDB: make -n -B in ${mkDir} found 0 compile commands${traced.error ? ' — ' + traced.error.slice(0, 200) : ''}`);
+      }
+      return;
+    }
+  }
+
   const found = findProjectFiles(root);
   const configs: CompileDbConfig[] = [];
 
@@ -120,9 +216,11 @@ async function generate(): Promise<void> {
   }
   const presets = getPresets(root);
   const presetErrors: string[] = [];
+  const presetDirs = new Set<string>();
   for (const p of presets) {
     if (!p?.name) continue;
     const cwd = resolveWsPath(p.workingDirectory, root);
+    presetDirs.add(path.resolve(cwd));
     const cmd = p.command || 'make';
     const args = Array.isArray(p.args) ? p.args : [];
     const traced = traceMakefile(cwd, cmd, args, extra);
@@ -135,18 +233,8 @@ async function generate(): Promise<void> {
 
   for (const mk of found.makefiles) {
     const mkDir = path.dirname(mk);
-    try {
-      const staticCfgs = parseMakefile(mk, mkDir, compiler, extra);
-      if (staticCfgs.some((c) => c.entries.length > 0)) {
-        configs.push(...staticCfgs);
-      } else if (!presets.length) {
-        const traced = traceMakefile(mkDir, 'make', [], extra);
-        if (traced.entries.length) {
-          const label = mkDir === root ? 'make' : `make:${path.basename(mkDir)}`;
-          configs.push({ name: label, source: mk, kind: 'make', entries: traced.entries });
-        }
-      }
-    } catch { /* unparsable makefile */ }
+    const res = resolveMakefileConfig(mk, root, compiler, extra, !presetDirs.has(path.resolve(mkDir)));
+    configs.push(...res.configs);
   }
   for (const db of findCmakeDb(root)) {
     if (fs.existsSync(db)) {
@@ -179,24 +267,16 @@ async function generate(): Promise<void> {
           const mkDir = path.dirname(found.makefiles[0]);
           const traced = traceMakefile(mkDir, 'make', args, extra);
           if (traced.entries.length) {
-            const name = args.length ? `make (${args.join(' ')})` : 'make';
+            const name = makeLabel(found.makefiles[0], root) + (args.length ? ` (${args.join(' ')})` : '');
+            await registerSingleConfig(root, { name, source: found.makefiles[0], kind: 'make', entries: traced.entries });
             const save = await vscode.window.showInformationMessage(
               `CompileDB: Traced ${traced.entries.length} entries. Save as preset in settings.json?`,
-              'Save Preset', 'Just Use Once'
+              'Save Preset', 'No'
             );
             if (save === 'Save Preset') {
-              await addPresetTemplate(root, args, name);
-              await generate();
-              return;
+              const relDir = path.relative(root, mkDir).replace(/\\/g, '/');
+              await addPresetTemplate(root, args, name, relDir ? `\${workspaceFolder}/${relDir}` : '${workspaceFolder}');
             }
-            const store = storeDir(root);
-            cleanLegacyRoot(root);
-            const file = writeDb(store, traced.entries, '');
-            const rootDb = path.join(root, 'compile_commands.json');
-            fs.copyFileSync(file, rootDb);
-            await contextGlobalState.update(STATE_KEY, name);
-            updateStatus(name);
-            vscode.window.showInformationMessage(`CompileDB: wrote ${traced.entries.length} entries → ${rootDb}`);
           } else {
             vscode.window.showWarningMessage(`CompileDB: make -n -B found 0 compile commands${traced.error ? ' — ' + traced.error.slice(0, 200) : ''}`);
           }
