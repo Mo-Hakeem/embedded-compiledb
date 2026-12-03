@@ -105,7 +105,7 @@ async function registerSingleConfig(root: string, c: CompileDbConfig): Promise<v
   const store = storeDir(root);
   const existing = readManifest(store);
   const others = (existing?.configs ?? []).filter((x) => x.name !== c.name);
-  const suffix = others.length > 0 ? '.' + sanitize(c.name) : '';
+  const suffix = '.' + sanitize(c.name);
   const writtenFile = writeDb(store, c.entries, suffix);
   const rootDb = path.join(root, 'compile_commands.json');
   fs.copyFileSync(writtenFile, rootDb);
@@ -684,9 +684,15 @@ async function showPanel(): Promise<void> {
     if (msg.type !== 'select' || !msg.name || !manifest) return;
     const cfg = manifest.configs.find((c) => c.name === msg.name);
     if (!cfg) return;
-    const src = path.join(store, cfg.file);
-    if (!fs.existsSync(src)) {
-      vscode.window.showWarningMessage(`CompileDB: ${cfg.file} missing — re-run Generate`);
+    const src = cfg.file ? path.join(store, cfg.file) : '';
+    if (!src || !fs.existsSync(src) || fs.statSync(src).isDirectory()) {
+      manifest.active = cfg.name;
+      fs.writeFileSync(path.join(store, 'compiledb.manifest.json'),
+        JSON.stringify(manifest, null, 2) + '\n', 'utf8');
+      await contextGlobalState.update(STATE_KEY, cfg.name);
+      updateStatus(cfg.name);
+      panel.webview.html = panelHtml(manifest, root);
+      await generate();
       return;
     }
     fs.copyFileSync(src, path.join(root, 'compile_commands.json'));

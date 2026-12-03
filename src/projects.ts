@@ -397,6 +397,9 @@ export function parseMakeDryRunOutput(stdout: string, initialDir: string, extra:
     const curDir = dirStack[dirStack.length - 1];
     for (const cmd of splitShellCommands(line)) {
       let tokens = tokenizeCmd(cmd);
+      while (tokens.length > 1 && /^(ccache|sccache|distcc|time|env)$/i.test(path.basename(tokens[0]).replace(/\.exe$/i, ''))) {
+        tokens = tokens.slice(1);
+      }
       if (!tokens.length || !isCompilerExe(tokens[0])) continue;
 
       // Expand @response files if present
@@ -487,11 +490,16 @@ export function traceMakefile(
   let res = cp.spawnSync(command, fullArgs, {
     cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, shell: false,
   });
+  if (res.error && process.platform === 'win32') {
+    res = cp.spawnSync(command, fullArgs, {
+      cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, shell: true,
+    });
+  }
   if (res.status !== 0 && /unknown|invalid|unrecognized/i.test(res.stderr || '') && /-w/.test(res.stderr || '')) {
     const fallbackArgs = ['-n', '-B', ...args];
     cmdLine = `${command} ${fallbackArgs.join(' ')}`;
     res = cp.spawnSync(command, fallbackArgs, {
-      cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, shell: false,
+      cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, shell: Boolean(res.error && process.platform === 'win32'),
     });
   }
   const stdout = res.stdout || '';

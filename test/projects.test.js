@@ -163,3 +163,13 @@ test('extractMakefileTargets: skips help/clean and prioritizes build targets', a
   const targets = extractMakefileTargets(mk);
   assert.deepStrictEqual(targets, ['all', 'firmware']);
 });
+
+test('parseMakeDryRunOutput: handles ccache/env wrappers', async () => {
+  const { parseMakeDryRunOutput } = await import('../out/projects.js');
+  const os = require('os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mkwrap-'));
+  const entries = parseMakeDryRunOutput('ccache arm-none-eabi-gcc -c -DFOO=1 main.c -o main.o', dir, []);
+  assert.strictEqual(entries.length, 1);
+  assert.ok(entries[0].arguments[0].endsWith('arm-none-eabi-gcc'));
+  assert.ok(entries[0].arguments.includes('-DFOO=1'));
+});
