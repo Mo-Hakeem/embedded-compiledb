@@ -2,7 +2,7 @@
   "name": "compiledb",
   "displayName": "CompileDB",
   "description": "Generate compile_commands.json for embedded projects — Keil, IAR, PlatformIO, STM32CubeIDE/e2studio (.cproject), Makefile, CMake — so clangd gets real flags, with multi-config switching.",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "publisher": "MohamedHakeem",
   "license": "MIT",
   "icon": "icon.png",
@@ -14,7 +14,9 @@
   "main": "./out/extension.js",
   "contributes": {
     "commands": [
-      { "command": "compiledb.generate", "title": "CompileDB: Generate compile_commands.json", "icon": "$(gear)" },
+      { "command": "compiledb.generate", "title": "CompileDB: Generate Active Configuration", "icon": "$(gear)" },
+      { "command": "compiledb.generateAll", "title": "CompileDB: Generate for All Configurations", "icon": "$(layers)" },
+      { "command": "compiledb.rescan", "title": "CompileDB: Rescan Workspace Projects", "icon": "$(refresh)" },
       { "command": "compiledb.switchConfig", "title": "CompileDB: Switch Active Configuration", "icon": "$(symbol-misc)" },
       { "command": "compiledb.refreshStatus", "title": "CompileDB: Refresh Status", "icon": "$(refresh)" },
       { "command": "compiledb.installLint", "title": "CompileDB: Install Embedded .clang-tidy Ruleset", "icon": "$(shield)" },

@@ -174,6 +174,11 @@ function resolveMakefileConfig(
 
 let isGenerating = false;
 
+function stopSpinner(): void {
+  isGenerating = false;
+  updateStatus();
+}
+
 async function generate(clickedUri?: vscode.Uri): Promise<void> {
   if (isGenerating) {
     vscode.window.showInformationMessage('CompileDB: generation already in progress...');
@@ -184,21 +189,43 @@ async function generate(clickedUri?: vscode.Uri): Promise<void> {
   isGenerating = true;
   statusBar.text = '$(sync~spin) CompileDB: generating...';
   try {
-    await runGenerate(root, clickedUri);
+    await runGenerate(root, clickedUri, false);
   } catch (err) {
+    stopSpinner();
     const msg = err instanceof Error ? err.message : String(err);
     log(`Unhandled error in generate(): ${msg}`);
     const act = await vscode.window.showErrorMessage(`CompileDB: generation failed — ${msg}`, 'Show Output');
     if (act === 'Show Output') outLog.show(true);
   } finally {
-    isGenerating = false;
-    updateStatus();
+    stopSpinner();
   }
 }
 
-async function runGenerate(root: string, clickedUri?: vscode.Uri): Promise<void> {
+async function generateAll(): Promise<void> {
+  if (isGenerating) {
+    vscode.window.showInformationMessage('CompileDB: generation already in progress...');
+    return;
+  }
+  const root = wsRoot();
+  if (!root) { vscode.window.showWarningMessage('CompileDB: no workspace folder'); return; }
+  isGenerating = true;
+  statusBar.text = '$(sync~spin) CompileDB: generating all...';
+  try {
+    await runGenerate(root, undefined, true);
+  } catch (err) {
+    stopSpinner();
+    const msg = err instanceof Error ? err.message : String(err);
+    log(`Unhandled error in generateAll(): ${msg}`);
+    const act = await vscode.window.showErrorMessage(`CompileDB: generation failed — ${msg}`, 'Show Output');
+    if (act === 'Show Output') outLog.show(true);
+  } finally {
+    stopSpinner();
+  }
+}
+
+async function runGenerate(root: string, clickedUri: vscode.Uri | undefined, allConfigs: boolean): Promise<void> {
   const [compiler, extra] = compilerAndExtra();
-  log(`--- generate() start root="${root}" compiler="${compiler}" clicked="${clickedUri?.fsPath ?? ''}" ---`);
+  log(`--- generate() start root="${root}" all=${allConfigs} compiler="${compiler}" clicked="${clickedUri?.fsPath ?? ''}" ---`);
 
   // If invoked via Explorer right-click on a specific Makefile/.mk, run in that file's directory
   if (clickedUri && fs.existsSync(clickedUri.fsPath) && fs.statSync(clickedUri.fsPath).isFile()) {
@@ -211,6 +238,7 @@ async function runGenerate(root: string, clickedUri?: vscode.Uri): Promise<void>
         await registerSingleConfig(root, res.configs[0]);
         return;
       }
+      stopSpinner();
       const rawArgs = await vscode.window.showInputBox({
         prompt: `Enter make arguments for ${path.relative(root, targetPath)} (e.g. all CONFIG=...)`,
         placeHolder: 'all CONFIG=... TARGET=...',
@@ -237,6 +265,56 @@ async function runGenerate(root: string, clickedUri?: vscode.Uri): Promise<void>
         if (act === 'Show Output') outLog.show(true);
       }
       return;
+    }
+  }
+
+  // If primary Generate was clicked (not Generate All) and an active config exists, regenerate ONLY that active config
+  if (!allConfigs && !clickedUri) {
+    const store = storeDir(root);
+    const manifest = readManifest(store);
+    const activeCfg = manifest?.configs.find((c) => c.name === manifest.active);
+    if (activeCfg) {
+      const preset = getPresets(root).find((p) => p.name === activeCfg.name);
+      if (preset) {
+        const cwd = resolveWsPath(preset.workingDirectory, root);
+        const traced = traceMakefile(cwd, preset.command || 'make', Array.isArray(preset.args) ? preset.args : [], extra);
+        if (traced.entries.length) {
+          await registerSingleConfig(root, { name: preset.name, source: path.join(cwd, 'Makefile'), kind: 'make', entries: traced.entries });
+          return;
+        }
+        stopSpinner();
+        const act = await vscode.window.showWarningMessage(
+          `CompileDB: preset "${preset.name}" produced 0 entries${traced.error ? ' — ' + traced.error.slice(0, 160) : ''}`,
+          'Show Output'
+        );
+        if (act === 'Show Output') outLog.show(true);
+        return;
+      }
+      if (activeCfg.kind === 'make' && fs.existsSync(activeCfg.source)) {
+        const res = resolveMakefileConfig(activeCfg.source, root, compiler, extra, true);
+        if (res.configs.length) {
+          await registerSingleConfig(root, { ...res.configs[0], name: activeCfg.name });
+          return;
+        }
+        stopSpinner();
+        const rawArgs = await vscode.window.showInputBox({
+          prompt: `No commands found for "${activeCfg.name}". Enter make arguments (e.g. all CONFIG=...)`,
+          placeHolder: 'all CONFIG=... TARGET=...',
+        });
+        if (rawArgs === undefined) return;
+        const args = rawArgs.trim() ? rawArgs.trim().split(/\s+/) : [];
+        const traced = traceMakefile(path.dirname(activeCfg.source), 'make', args, extra);
+        if (traced.entries.length) {
+          await registerSingleConfig(root, { name: activeCfg.name, source: activeCfg.source, kind: 'make', entries: traced.entries });
+        } else {
+          const act = await vscode.window.showWarningMessage(
+            `CompileDB: 0 entries found for "${activeCfg.name}"${traced.error ? ' — ' + traced.error.slice(0, 160) : ''}`,
+            'Show Output'
+          );
+          if (act === 'Show Output') outLog.show(true);
+        }
+        return;
+      }
     }
   }
 
@@ -300,14 +378,18 @@ async function runGenerate(root: string, clickedUri?: vscode.Uri): Promise<void>
 
   const usable = configs.filter((c) => c.entries.length > 0);
   if (!usable.length) {
+    stopSpinner();
     if (found.makefiles.length > 0) {
       const detail = presetErrors.length ? ` (${presetErrors[0]})` : '';
       const pick = await vscode.window.showInformationMessage(
         `CompileDB: Found Makefile(s) but could not extract compile commands${detail}. Run 'make -n -B' with custom args or add a preset in settings.json?`,
         'Run make with args...',
-        'Add Preset to settings.json'
+        'Add Preset to settings.json',
+        'Show Output'
       );
-      if (pick === 'Add Preset to settings.json') {
+      if (pick === 'Show Output') {
+        outLog.show(true);
+      } else if (pick === 'Add Preset to settings.json') {
         await addPresetTemplate(root);
       } else if (pick === 'Run make with args...') {
         const rawArgs = await vscode.window.showInputBox({
@@ -374,25 +456,69 @@ async function runGenerate(root: string, clickedUri?: vscode.Uri): Promise<void>
     `CompileDB: wrote ${usable.length} config(s); active = ${chosen.config.name} (${chosen.config.entries.length} entries) → ${rootDb}`);
 }
 
+async function rescanWorkspace(silent = false): Promise<void> {
+  const root = wsRoot();
+  if (!root) return;
+  const store = storeDir(root);
+  const existing = readManifest(store);
+  const found = findProjectFiles(root);
+  const cmakeDbs = findCmakeDb(root);
+  const presets = getPresets(root);
+  log(`rescanWorkspace: uvprojx=${found.uvprojx.length} ewp=${found.ewp.length} pio=${found.pio.length} cproject=${found.cproject.length} makefiles=${found.makefiles.length} cmake=${cmakeDbs.length} presets=${presets.length}`);
+
+  const kept = (existing?.configs ?? []).filter((c) => fs.existsSync(c.source));
+  const bySource = new Set(kept.map((c) => path.resolve(c.source)));
+  const discovered: ManifestConfig[] = [...kept];
+
+  for (const p of presets) {
+    if (!p?.name || discovered.some((c) => c.name === p.name)) continue;
+    const src = path.join(resolveWsPath(p.workingDirectory, root), 'Makefile');
+    discovered.push({ name: p.name, kind: 'make', source: src, file: '', entries: 0 });
+  }
+  for (const mk of found.makefiles) {
+    if (!bySource.has(path.resolve(mk))) {
+      discovered.push({ name: makeLabel(mk, root), kind: 'make', source: mk, file: '', entries: 0 });
+    }
+  }
+  if (discovered.length || existing) {
+    const active = discovered.some((c) => c.name === existing?.active)
+      ? existing!.active
+      : (discovered[0]?.name ?? '');
+    fs.writeFileSync(path.join(store, 'compiledb.manifest.json'), JSON.stringify({ active, configs: discovered }, null, 2) + '\n', 'utf8');
+    if (active) await contextGlobalState.update(STATE_KEY, active);
+    updateStatus(active || undefined);
+  }
+  if (!silent) {
+    vscode.window.showInformationMessage(`CompileDB: found ${found.makefiles.length} Makefile(s), ${found.uvprojx.length + found.ewp.length + found.pio.length + found.cproject.length} IDE project(s)`);
+  }
+}
+
 async function switchConfig(): Promise<void> {
   const root = wsRoot();
   if (!root) return;
   const store = storeDir(root);
   const manifest = readManifest(store);
-  if (!manifest?.configs.length) {
-    vscode.window.showInformationMessage('CompileDB: no configs — run Generate first');
-    return;
-  }
-  const pick = await vscode.window.showQuickPick(
-    manifest.configs.map((c) => ({
-      label: `${c.name === manifest.active ? '$(check) ' : ''}${c.name}`,
-      description: `${c.kind} · ${c.entries} entries`,
+  const items: Array<vscode.QuickPickItem & { config?: ManifestConfig; action?: 'rescan' | 'genAll' }> = [
+    ...(manifest?.configs ?? []).map((c) => ({
+      label: `${c.name === manifest?.active ? '$(check) ' : ''}${c.name}`,
+      description: `${c.kind} · ${c.entries ? c.entries + ' entries' : 'not generated yet'}`,
       config: c,
-    })), { placeHolder: 'Active compile DB for clangd' });
+    })),
+    { label: '$(refresh) Rescan Workspace Projects', description: 'Refresh discovered Makefiles & IDE projects', action: 'rescan' },
+    { label: '$(layers) Generate for All Configurations', description: 'Run generation across all discovered configs', action: 'genAll' },
+  ];
+  const pick = await vscode.window.showQuickPick(items, { placeHolder: 'Active compile DB for clangd' });
   if (!pick) return;
-  const src = path.join(store, pick.config.file);
-  if (!fs.existsSync(src)) {
-    vscode.window.showWarningMessage(`CompileDB: ${pick.config.file} missing — re-run Generate`);
+  if (pick.action === 'rescan') { await rescanWorkspace(false); return; }
+  if (pick.action === 'genAll') { await generateAll(); return; }
+  if (!pick.config || !manifest) return;
+  const src = pick.config.file ? path.join(store, pick.config.file) : '';
+  if (!src || !fs.existsSync(src)) {
+    manifest.active = pick.config.name;
+    fs.writeFileSync(path.join(store, 'compiledb.manifest.json'), JSON.stringify(manifest, null, 2) + '\n', 'utf8');
+    await contextGlobalState.update(STATE_KEY, pick.config.name);
+    updateStatus(pick.config.name);
+    await generate();
     return;
   }
   fs.copyFileSync(src, path.join(root, 'compile_commands.json'));
@@ -590,7 +716,9 @@ export function activate(context: vscode.ExtensionContext) {
   genBar.show();
   context.subscriptions.push(genBar);
   context.subscriptions.push(
-    vscode.commands.registerCommand('compiledb.generate', generate),
+    vscode.commands.registerCommand('compiledb.generate', (uri?: vscode.Uri) => generate(uri)),
+    vscode.commands.registerCommand('compiledb.generateAll', generateAll),
+    vscode.commands.registerCommand('compiledb.rescan', () => rescanWorkspace(false)),
     vscode.commands.registerCommand('compiledb.switchConfig', switchConfig),
     vscode.commands.registerCommand('compiledb.refreshStatus', () => updateStatus()),
     vscode.commands.registerCommand('compiledb.installLint', installLint),
@@ -598,6 +726,16 @@ export function activate(context: vscode.ExtensionContext) {
     vscode.commands.registerCommand('compiledb.writeCompileFlags', writeCompileFlags),
     vscode.commands.registerCommand('compiledb.showPanel', showPanel),
   );
+  const watcher = vscode.workspace.createFileSystemWatcher('**/{Makefile,makefile,*.mk,*.uvprojx,*.ewp,platformio.ini,.cproject}');
+  let rescanTimer: ReturnType<typeof setTimeout> | undefined;
+  const scheduleRescan = () => {
+    if (rescanTimer) clearTimeout(rescanTimer);
+    rescanTimer = setTimeout(() => { void rescanWorkspace(true); }, 500);
+  };
+  watcher.onDidCreate(scheduleRescan);
+  watcher.onDidDelete(scheduleRescan);
+  context.subscriptions.push(watcher);
+  void rescanWorkspace(true);
   updateStatus();
 }
 
