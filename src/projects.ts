@@ -19,6 +19,10 @@ export function splitFlags(s: string | undefined): string[] {
   return (s ?? '').split(/[;]+/).map((x) => x.trim()).filter(Boolean);
 }
 
+function splitKeilDefines(s: string | undefined): string[] {
+  return (s ?? '').split(/[;,\s]+/).map((x) => x.trim()).filter(Boolean);
+}
+
 function cFiles(list: string[], projDir: string): string[] {
   const out: string[] = [];
   for (const f of list) {
@@ -54,14 +58,13 @@ function entryFor(file: string, projDir: string, compiler: string,
 // ---------- Keil .uvprojx ----------
 export function parseUvprojx(xml: string, projDir: string,
                               compiler: string, extra: string[]): CompileDbConfig[] {
+  const cleanXml = xml.replace(/<!--[\s\S]*?-->/g, '');
   const targets: CompileDbConfig[] = [];
-  // split into <Target>...</Target> blocks
-  const targetRe = /<Target>\s*<TargetName>([^<]*)<\/TargetName>([\s\S]*?)(?=<Target>|<\/Targets>)/g;
+  const targetRe = /<Target\b[^>]*>([\s\S]*?)<\/Target>/g;
   let tm: RegExpExecArray | null;
-  while ((tm = targetRe.exec(xml))) {
-    const name = tm[1].trim() || 'target';
-    const body = tm[2];
-    // <Define>/<IncludePath> may repeat; collect all occurrences
+  while ((tm = targetRe.exec(cleanXml))) {
+    const body = tm[1];
+    const name = /<TargetName>([^<]*)<\/TargetName>/.exec(body)?.[1]?.trim() || 'target';
     const all = (tag: string): string[] => {
       const out: string[] = [];
       const re = new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`, 'g');
@@ -69,11 +72,12 @@ export function parseUvprojx(xml: string, projDir: string,
       while ((m = re.exec(body))) out.push(m[1]);
       return out;
     };
-    const defines = all('Define').flatMap(splitFlags);
+    const defines = all('Define').flatMap(splitKeilDefines);
     const includes = all('IncludePath').flatMap(splitFlags);
     const rawFiles: string[] = [];
     for (const fm of body.matchAll(/<File>([\s\S]*?)<\/File>/g)) {
       const fBody = fm[1];
+      if (/<IncludeInBuild>\s*0\s*<\/IncludeInBuild>/.test(fBody)) continue;
       const fp = /<FilePath>([^<]+)<\/FilePath>/.exec(fBody)?.[1]?.trim();
       const fn = /<FileName>([^<]+)<\/FileName>/.exec(fBody)?.[1]?.trim();
       if (fp || fn) rawFiles.push((fp || fn)!);
@@ -93,24 +97,39 @@ export function parseUvprojx(xml: string, projDir: string,
 // ---------- IAR .ewp ----------
 export function parseEwp(xml: string, projDir: string,
                          compiler: string, extra: string[]): CompileDbConfig[] {
-  const grabOpt = (name: string): string => {
-    const re = new RegExp(
-      `<option>\\s*<name>${name}</name>\\s*<state>[^<]*</state>\\s*<data>([\\s\\S]*?)</data>`, 'g');
-    const out: string[] = [];
-    let m: RegExpExecArray | null;
-    while ((m = re.exec(xml))) out.push(m[1]);
-    return out.join(';');
-  };
-  const defines = splitFlags(grabOpt('CCDefines').replace(/;/g, ';'));
-  const includes = splitFlags(grabOpt('CCIncludePath'));
-  const files = cFiles(
-    [...xml.matchAll(/<file>\s*<name>([^<]+)<\/name>/g)].map((m) => m[1].trim()),
-    projDir);
-  const name = /<name>([^<]+)<\/name>/.exec(xml)?.[1]?.trim() ?? 'project';
-  return [{
-    name, source: path.join(projDir, 'project.ewp'), kind: 'iar',
-    entries: files.map((f) => entryFor(f, projDir, compiler, defines, includes, extra)),
-  }];
+  const cleanXml = xml.replace(/<!--[\s\S]*?-->/g, '');
+  const cfgBlocks = [...cleanXml.matchAll(/<configuration\b[^>]*>([\s\S]*?)<\/configuration>/g)];
+  const blocks = cfgBlocks.length ? cfgBlocks.map((b) => b[1]) : [cleanXml];
+  const filePaths = [...cleanXml.matchAll(/<file>\s*<name>([^<]+)<\/name>/g)]
+    .map((m) => m[1].trim().replace(/\$PROJ_DIR\$[\\/]?/g, '').replace(/\\/g, '/'));
+  const files = cFiles(filePaths, projDir);
+  const out: CompileDbConfig[] = [];
+
+  for (const body of blocks) {
+    const grabOpt = (optName: string): string[] => {
+      const res: string[] = [];
+      const re = new RegExp(`<option>\\s*<name>${optName}</name>([\\s\\S]*?)</option>`, 'g');
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(body))) {
+        const inner = m[1];
+        const dataMatches = [...inner.matchAll(/<data>([\s\S]*?)<\/data>/g)];
+        if (dataMatches.length) {
+          for (const d of dataMatches) res.push(...splitFlags(d[1]));
+        } else {
+          for (const st of inner.matchAll(/<state>([^<]*)<\/state>/g)) res.push(...splitFlags(st[1]));
+        }
+      }
+      return res;
+    };
+    const defines = grabOpt('CCDefines');
+    const includes = grabOpt('CCIncludePath');
+    const name = /<name>([^<]+)<\/name>/.exec(body)?.[1]?.trim() ?? 'project';
+    out.push({
+      name, source: path.join(projDir, 'project.ewp'), kind: 'iar',
+      entries: files.map((f) => entryFor(f, projDir, compiler, defines, includes, extra)),
+    });
+  }
+  return out;
 }
 
 // ---------- PlatformIO ----------
@@ -126,7 +145,10 @@ export function parsePlatformIO(projectDir: string,
     const db = path.join(pioDir, env, 'compile_commands.json');
     let entries: CompileDbEntry[] = [];
     if (fs.existsSync(db)) {
-      try { entries = JSON.parse(fs.readFileSync(db, 'utf8')); } catch { entries = []; }
+      try {
+        const parsed = JSON.parse(fs.readFileSync(db, 'utf8'));
+        entries = Array.isArray(parsed) ? parsed : [];
+      } catch { entries = []; }
       configs.push({ name: `pio:${env}`, source: db, kind: 'platformio', entries });
     } else {
       configs.push({
@@ -144,36 +166,35 @@ export function parseCproject(xml: string, projDir: string, workspaceRoot: strin
   const blocks = [...xml.matchAll(/<configuration\b[^>]*>([\s\S]*?)<\/configuration>/g)];
   const nameRe = /<configuration\b[^>]*\bname="([^"]+)"/;
   for (const b of blocks) {
-    const head = b[0].slice(0, 300);
+    const headEnd = b[0].indexOf('>');
+    const head = headEnd >= 0 ? b[0].slice(0, headEnd + 1) : b[0].slice(0, 300);
     const nm = nameRe.exec(head) ?? /name="([^"]+)"/.exec(head);
     const name = nm?.[1] ?? 'default';
     const body = b[1];
     const optVal = (idPart: string): string[] => {
-      // <option id="...GCC_SYMBOLS..." value="A;B"/> or listOptionValue children
       const out: string[] = [];
-      const re = new RegExp(`<option\\b[^>]*id="[^"]*${idPart}[^"]*"[^>]*>([\\s\\S]*?)</option>|<option\\b[^>]*id="[^"]*${idPart}[^"]*"[^>]*/>`, 'g');
+      const re = new RegExp(`<option\\b[^>]*id="[^"]*${idPart}[^"]*"[^>]*(?:/>|>([\\s\\S]*?)</option>)`, 'g');
       let m: RegExpExecArray | null;
       while ((m = re.exec(body))) {
         const seg = m[0];
         const vm = /\bvalue="([^"]*)"/.exec(seg);
-        if (vm) out.push(...splitFlags(vm[1]));
+        if (vm) out.push(...splitFlags(vm[1].replace(/&quot;/g, '"').replace(/&amp;/g, '&')));
         for (const lv of seg.matchAll(/<listOptionValue\b[^>]*\bvalue="([^"]*)"/g)) {
-          out.push(...splitFlags(lv[1]));
+          out.push(...splitFlags(lv[1].replace(/&quot;/g, '"').replace(/&amp;/g, '&')));
         }
       }
       return out;
     };
-    const defines = optVal('GCC_SYMBOLS');
-    const includes = optVal('GCC_INCLUDES');
-    // source entries: <entry flags=".." kind="sourcePath" name="src" .../>
+    const defines = [...new Set([...optVal('GCC_SYMBOLS'), ...optVal('GXX_SYMBOLS')])];
+    const includes = [...new Set([...optVal('GCC_INCLUDES'), ...optVal('GXX_INCLUDES')])];
     const srcDirs: string[] = [];
     for (const em of body.matchAll(/<entry\b[^>]*>/g)) {
       const tag = em[0];
       if (!/sourcePath/.test(tag)) continue;
       const flags = parseInt(/\bflags="(\d+)"/.exec(tag)?.[1] ?? '0', 10);
-      if (flags & 0x1) continue; // excluded from build
-      const nm2 = /\bname="([^"]+)"/.exec(tag)?.[1];
-      if (nm2) srcDirs.push(nm2);
+      if (flags & 0x1) continue;
+      const nm2 = /\bname="([^"]*)"/.exec(tag)?.[1];
+      if (nm2 !== undefined) srcDirs.push(nm2 || '.');
     }
     const files = collectCDTSources(srcDirs, projDir, workspaceRoot);
     const entries = files.map((f) => entryFor(f, projDir, compiler, defines, includes.map(resolveCdtPath.bind(null, projDir, workspaceRoot)), extra));
@@ -210,7 +231,7 @@ function collectCDTSources(srcDirs: string[], projDir: string, workspaceRoot: st
     for (const e of ents) {
       const p = path.join(dir, e.name);
       if (e.isDirectory()) {
-        if (/^(\.git|build|Debug|Release|obj|cmake-build)/i.test(e.name)) continue;
+        if (/^(\.git|build|Debug|Release|obj|cmake-build)$/i.test(e.name)) continue;
         walkDir(p, depth + 1);
       } else if (/\.(c|cc|cpp|cxx)$/i.test(e.name)) {
         if (!seen.has(p)) { seen.add(p); out.push(p); }
@@ -316,13 +337,13 @@ export function parseMakefile(makePath: string, projDir: string,
   const defTokens = get('C_DEFS', 'DEFS', 'CPPDEFS').split(/[;\s]+/).filter(Boolean);
   const defs = [
     ...extractFlagValues(defTokens, '-D'),
-    ...defTokens.filter((d) => !d.startsWith('-')),
+    ...defTokens.filter((d, idx, arr) => !d.startsWith('-') && (idx === 0 || arr[idx - 1] !== '-U')),
     ...extractFlagValues(cflags, '-D'),
   ];
   const incTokens = get('C_INCLUDES', 'INCLUDES', 'C_INCS').split(/[;,\s]+/).filter(Boolean);
   const incs = [
     ...extractFlagValues(incTokens, '-I'),
-    ...incTokens.filter((i) => !i.startsWith('-')),
+    ...incTokens.filter((i, idx, arr) => !i.startsWith('-') && (idx === 0 || !/^-(?:isystem|iquote|idirafter)$/.test(arr[idx - 1]))),
     ...extractFlagValues(cflags, '-I'),
   ];
   const entries = files.map((f) => entryFor(f, projDir, compiler, [...new Set(defs)], [...new Set(incs)], extra));
@@ -345,7 +366,8 @@ function expandMakeSources(expr: string, projDir: string): string[] {
     }
   }
   for (const tok of expr.split(/\s+/)) {
-    const t = tok.replace(/\$\([^)]*\)/g, '').replace(/^['"]|['"]$/g, '');
+    if (/\$\([^)]*\)|\$\{[^}]*\}/.test(tok)) continue;
+    const t = tok.replace(/^['"]|['"]$/g, '');
     if (/\.(c|cc|cpp|cxx)$/i.test(t)) {
       const p = path.isAbsolute(t) ? t : path.join(projDir, t);
       if (fs.existsSync(p)) out.push(p);
@@ -364,23 +386,29 @@ function splitShellCommands(line: string): string[] {
   const cmds: string[] = [];
   let cur = '';
   let q: string | null = null;
+  let bs = 0;
   for (let i = 0; i < line.length; i++) {
     const ch = line[i];
     if (q) {
       cur += ch;
-      if (ch === q && (q === "'" || line[i - 1] !== '\\')) q = null;
-    } else if ((ch === '"' || ch === "'") && line[i - 1] !== '\\') {
+      if (ch === q && (q === "'" || bs % 2 === 0)) q = null;
+      bs = (ch === '\\') ? bs + 1 : 0;
+    } else if ((ch === '"' || ch === "'") && bs % 2 === 0) {
       q = ch;
       cur += ch;
+      bs = 0;
     } else if (ch === ';') {
       if (cur.trim()) cmds.push(cur.trim());
       cur = '';
+      bs = 0;
     } else if (ch === '&' && line[i + 1] === '&') {
       if (cur.trim()) cmds.push(cur.trim());
       cur = '';
+      bs = 0;
       i++;
     } else {
       cur += ch;
+      bs = (ch === '\\') ? bs + 1 : 0;
     }
   }
   if (cur.trim()) cmds.push(cur.trim());
@@ -429,22 +457,29 @@ export function parseMakeDryRunOutput(stdout: string, initialDir: string, extra:
   for (const rawLine of joined.split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line || line.startsWith('#')) continue;
-    const enterM = /^(?:[A-Za-z0-9_.-]*make(?:\.exe)?(?:\[\d+\])?):\s+Entering directory\s+[`']([^'`]+)['"]/.exec(line);
+    const enterM = /^[^\s:]*(?:make(?:\.exe)?(?:\[\d+\])?):\s+Entering directory\s+[`']([^'`]+)['"]/.exec(line);
     if (enterM) { dirStack.push(path.resolve(enterM[1])); continue; }
-    const leaveM = /^(?:[A-Za-z0-9_.-]*make(?:\.exe)?(?:\[\d+\])?):\s+Leaving directory\s+[`']([^'`]+)['"]/.exec(line);
+    const leaveM = /^[^\s:]*(?:make(?:\.exe)?(?:\[\d+\])?):\s+Leaving directory\s+[`']([^'`]+)['"]/.exec(line);
     if (leaveM) { if (dirStack.length > 1) dirStack.pop(); continue; }
 
     let curDir = dirStack[dirStack.length - 1];
     for (const cmd of splitShellCommands(line)) {
       let tokens = tokenizeCmd(cmd.replace(/^\(\s*|\s*\)$/g, ''));
-      if (tokens.length >= 2 && tokens[0] === 'cd' && !tokens[1].startsWith('-')) {
-        curDir = path.isAbsolute(tokens[1]) ? tokens[1] : path.resolve(curDir, tokens[1]);
-        continue;
+      if (tokens.length >= 2 && tokens[0].toLowerCase() === 'cd') {
+        const cdTarget = (tokens[1].toLowerCase() === '/d' && tokens.length >= 3) ? tokens[2] : tokens[1];
+        if (cdTarget && !cdTarget.startsWith('-')) {
+          curDir = path.isAbsolute(cdTarget) ? cdTarget : path.resolve(curDir, cdTarget);
+          continue;
+        }
       }
       while (tokens.length > 1 && (/^[A-Za-z_]\w*=/.test(tokens[0]) || /^(ccache|sccache|distcc|time|env)$/i.test(path.basename(tokens[0]).replace(/\.exe$/i, '')))) {
+        const w = path.basename(tokens[0]).replace(/\.exe$/i, '').toLowerCase();
         tokens = tokens.slice(1);
+        if ((w === 'env' || w === 'time') && tokens.length > 1 && tokens[0].startsWith('-')) tokens = tokens.slice(1);
       }
       if (!tokens.length || !isCompilerExe(tokens[0])) continue;
+      // Skip dependency-only / preprocess-only calls so they don't overwrite real -c entries
+      if (tokens.some((t) => t === '-M' || t === '-MM') && !tokens.includes('-c')) continue;
 
       // Expand @response files if present
       const expanded: string[] = [];
@@ -472,9 +507,22 @@ export function parseMakeDryRunOutput(stdout: string, initialDir: string, extra:
       if (!sources.length) continue;
 
       const dirNorm = curDir.replace(/\\/g, '/');
-      // Split malformed comma-joined -I flags (e.g. -Ipath1,../include) unless literal path exists
+      // Split malformed comma-joined -I flags (e.g. -Ipath1,../include or -I path1,../include) unless literal path exists
       const normalizedTokens: string[] = [];
-      for (const t of tokens) {
+      for (let i = 0; i < tokens.length; i++) {
+        const t = tokens[i];
+        if (t === '-I' && i + 1 < tokens.length && tokens[i + 1].includes(',')) {
+          const rest = tokens[++i];
+          const literal = path.isAbsolute(rest) ? rest : path.resolve(curDir, rest);
+          if (!fs.existsSync(literal)) {
+            for (const part of rest.split(',')) {
+              if (part.trim()) normalizedTokens.push('-I' + part.trim());
+            }
+            continue;
+          }
+          normalizedTokens.push('-I', rest);
+          continue;
+        }
         if (t.startsWith('-I') && t.length > 2 && t.includes(',')) {
           const rest = t.slice(2);
           const literal = path.isAbsolute(rest) ? rest : path.resolve(curDir, rest);
@@ -530,29 +578,35 @@ export function traceMakefile(
   extra: string[] = []
 ): { entries: CompileDbEntry[]; error?: string; exitCode?: number | null; stdoutLines?: number; cmdLine?: string } {
   const fullArgs = ['-n', '-B', '-w', ...args];
-  let cmdLine = `${command} ${fullArgs.join(' ')}`;
+  const candidates = command === 'make' ? ['make', 'mingw32-make', 'gmake'] : [command];
+  let cmdUsed = command;
+  let cmdLine = `${cmdUsed} ${fullArgs.join(' ')}`;
   let usedShell = false;
-  let res = cp.spawnSync(command, fullArgs, {
+  let res = cp.spawnSync(cmdUsed, fullArgs, {
     cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: 60000, shell: false,
   });
-  if (res.error && process.platform === 'win32') {
-    usedShell = true;
-    res = cp.spawnSync(command, fullArgs, {
-      cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: 60000, shell: true,
-    });
-  }
-  if (res.error && command === 'make') {
-    for (const alt of ['mingw32-make', 'gmake']) {
+  if (res.error) {
+    for (const alt of candidates.slice(1)) {
       const r2 = cp.spawnSync(alt, fullArgs, {
-        cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: 60000, shell: process.platform === 'win32',
+        cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: 60000, shell: false,
       });
-      if (!r2.error) { res = r2; command = alt; cmdLine = `${alt} ${fullArgs.join(' ')}`; usedShell = process.platform === 'win32'; break; }
+      if (!r2.error) { res = r2; cmdUsed = alt; cmdLine = `${alt} ${fullArgs.join(' ')}`; break; }
+    }
+  }
+  if (res.error && process.platform === 'win32') {
+    for (const alt of candidates) {
+      const r2 = cp.spawnSync(alt, fullArgs, {
+        cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: 60000, shell: true,
+      });
+      if (!r2.error && (r2.status === 0 || (r2.stdout || '').trim())) {
+        res = r2; cmdUsed = alt; cmdLine = `${alt} ${fullArgs.join(' ')}`; usedShell = true; break;
+      }
     }
   }
   if (res.status !== 0 && /unknown|invalid|unrecognized/i.test(res.stderr || '') && /-w/.test(res.stderr || '')) {
     const fallbackArgs = ['-n', '-B', ...args];
-    cmdLine = `${command} ${fallbackArgs.join(' ')}`;
-    res = cp.spawnSync(command, fallbackArgs, {
+    cmdLine = `${cmdUsed} ${fallbackArgs.join(' ')}`;
+    res = cp.spawnSync(cmdUsed, fallbackArgs, {
       cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: 60000, shell: usedShell,
     });
   }

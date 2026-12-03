@@ -13,12 +13,12 @@ Copy-Item -Recurse "$root\out" "$stage\extension\"
 $contentTypes = @'
 <?xml version="1.0" encoding="utf-8"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
-  <Default Extension=".vsixmanifest" ContentType="text/xml" />
-  <Default Extension=".json" ContentType="application/json" />
-  <Default Extension=".md" ContentType="text/markdown" />
-  <Default Extension=".png" ContentType="image/png" />
-  <Default Extension=".js" ContentType="application/javascript" />
-  <Default Extension=".map" ContentType="application/json" />
+  <Default Extension="vsixmanifest" ContentType="text/xml" />
+  <Default Extension="json" ContentType="application/json" />
+  <Default Extension="md" ContentType="text/markdown" />
+  <Default Extension="png" ContentType="image/png" />
+  <Default Extension="js" ContentType="application/javascript" />
+  <Default Extension="map" ContentType="application/json" />
   <Override PartName="/extension/LICENSE" ContentType="text/plain" />
 </Types>
 '@

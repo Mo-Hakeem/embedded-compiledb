@@ -224,3 +224,51 @@ test('findCmakeDb & findProjectFiles: ignore root compile_commands.json and Make
   assert.strictEqual(found.makefiles.length, 1);
   assert.ok(found.makefiles[0].endsWith('GNUmakefile'));
 });
+
+test('parseUvprojx, parseEwp, parseCproject: edge cases (IncludeInBuild, state, self-closing option)', async () => {
+  const { parseUvprojx, parseEwp, parseCproject } = await import('../out/projects.js');
+  const os = require('os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ideedge-'));
+  fs.writeFileSync(path.join(dir, 'root.c'), '');
+
+  const uv = `<Targets><Target><TargetName>App</TargetName><Define>A,B C</Define><File><FilePath>a.c</FilePath></File><File><FilePath>skip.c</FilePath><IncludeInBuild>0</IncludeInBuild></File></Target></Targets>`;
+  const uvCfgs = parseUvprojx(uv, dir, 'armclang', []);
+  assert.strictEqual(uvCfgs[0].entries.length, 1);
+  assert.ok(uvCfgs[0].entries[0].arguments.includes('-DA'));
+  assert.ok(uvCfgs[0].entries[0].arguments.includes('-DB'));
+
+  const ewp = `<project><configuration><name>Debug</name><option><name>CCDefines</name><state>EWP_ST=1</state></option><option><name>CCIncludePath</name><state>$PROJ_DIR$\\inc</state></option></configuration><file><name>$PROJ_DIR$\\src\\x.c</name></file></project>`;
+  const ewpCfgs = parseEwp(ewp, dir, 'iccarm', []);
+  assert.strictEqual(ewpCfgs[0].name, 'Debug');
+  assert.ok(ewpCfgs[0].entries[0].file.endsWith('src/x.c'));
+  assert.ok(ewpCfgs[0].entries[0].arguments.includes('-DEWP_ST=1'));
+
+  const cdt = `<cproject><storageModule><configuration name="Cfg"><option id="GCC_SYMBOLS.1" value="S1"/><option id="GCC_INCLUDES.2" value="inc"/><sourceEntries><entry flags="0" kind="sourcePath" name=""/></sourceEntries></configuration></storageModule></cproject>`;
+  const cdtCfgs = parseCproject(cdt, dir, dir, 'gcc', []);
+  assert.strictEqual(cdtCfgs.length, 1);
+  assert.ok(cdtCfgs[0].entries[0].arguments.includes('-DS1'));
+});
+
+test('parseMakefile & parseMakeDryRunOutput: -U, unexpanded $(VAR), /usr/bin/make, cd /d, -MM, space -I a,b', async () => {
+  const { parseMakefile, parseMakeDryRunOutput } = await import('../out/projects.js');
+  const os = require('os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mkedge2-'));
+  fs.writeFileSync(path.join(dir, 'a.c'), '');
+  const mk = path.join(dir, 'Makefile');
+  fs.writeFileSync(mk, 'C_DEFS = -U DEBUG -DKEEP\nC_INCLUDES = -isystem sys\nC_SOURCES = a.c $(UNDEF)/b.o\n');
+  const cfgs = parseMakefile(mk, dir, 'gcc', []);
+  assert.strictEqual(cfgs[0].entries.length, 1);
+  assert.ok(!cfgs[0].entries[0].arguments.includes('-DDEBUG'));
+  assert.ok(!cfgs[0].entries[0].arguments.includes('-Isys'));
+
+  const stdout = [
+    `/usr/bin/make[1]: Entering directory '${dir}'`,
+    `env -i gcc -MM a.c`,
+    `cd /d sub && gcc -c -I a,b -DSTR="C:\\\\" a.c -o a.o`,
+    `/usr/bin/make[1]: Leaving directory '${dir}'`,
+  ].join('\n');
+  const entries = parseMakeDryRunOutput(stdout, dir, []);
+  assert.strictEqual(entries.length, 1);
+  assert.ok(entries[0].arguments.includes('-Ia'));
+  assert.ok(entries[0].arguments.includes('-Ib'));
+});

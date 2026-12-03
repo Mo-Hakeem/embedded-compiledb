@@ -2,7 +2,7 @@
   "name": "compiledb",
   "displayName": "CompileDB",
   "description": "Generate compile_commands.json for embedded projects — Keil, IAR, PlatformIO, STM32CubeIDE/e2studio (.cproject), Makefile, CMake — so clangd gets real flags, with multi-config switching.",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "publisher": "MohamedHakeem",
   "license": "MIT",
   "icon": "icon.png",
@@ -26,7 +26,7 @@
     ],
     "menus": {
       "explorer/context": [
-        { "command": "compiledb.generate", "when": "resourceExtname =~ /\\.(uvprojx|ewp|mk)$/ || resourceFilename =~ /^(Makefile(\\..*)?|GNUmakefile|platformio\\.ini|\\.cproject)$/i", "group": "navigation" }
+        { "command": "compiledb.generate", "when": "resourceExtname =~ /\\.(uvprojx|ewp|mk)$/i || resourceFilename =~ /^(Makefile(\\..*)?|GNUmakefile|platformio\\.ini|\\.cproject)$/i", "group": "navigation" }
       ]
     },
     "configuration": {
