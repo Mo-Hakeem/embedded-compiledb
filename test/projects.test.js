@@ -173,3 +173,54 @@ test('parseMakeDryRunOutput: handles ccache/env wrappers', async () => {
   assert.ok(entries[0].arguments[0].endsWith('arm-none-eabi-gcc'));
   assert.ok(entries[0].arguments.includes('-DFOO=1'));
 });
+
+test('parseMakefile: Windows backslash paths, split -I/-D, and root wildcard', async () => {
+  const { parseMakefile } = await import('../out/projects.js');
+  const os = require('os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mkwin-'));
+  fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'root.c'), '');
+  fs.writeFileSync(path.join(dir, 'src', 'app.c'), '');
+  const mk = path.join(dir, 'Makefile');
+  fs.writeFileSync(mk, 'C_DEFS = -D FOO -DBAR=1\nC_INCLUDES = -I inc\nC_SOURCES = $(wildcard *.c) src\\app.c\n');
+  const cfgs = parseMakefile(mk, dir, 'arm-none-eabi-gcc', []);
+  assert.strictEqual(cfgs.length, 1);
+  assert.strictEqual(cfgs[0].entries.length, 2);
+  const args = cfgs[0].entries[0].arguments;
+  assert.ok(args.includes('-DFOO'));
+  assert.ok(args.includes('-DBAR=1'));
+  assert.ok(args.some((a) => a.startsWith('-I') && a.endsWith('/inc')));
+});
+
+test('parseMakeDryRunOutput: versioned compilers, mingw32-make, cd, env, quotes, and @rsp', async () => {
+  const { parseMakeDryRunOutput } = await import('../out/projects.js');
+  const os = require('os');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mkadv-'));
+  const sub = path.join(root, 'drv');
+  fs.mkdirSync(sub, { recursive: true });
+  fs.writeFileSync(path.join(sub, 'flags.rsp'), '-DRSP_FLAG=1 -Iinc');
+  const stdout = [
+    `mingw32-make[1]: Entering directory '${sub}'`,
+    `LC_ALL=C gcc-13 -c -DFOO=\\"bar\\" -D BAZ=qux.c @flags.rsp spi.c -o spi.o`,
+    `cd sub2 && armcc -c main.c -o main.o`,
+    `mingw32-make[1]: Leaving directory '${sub}'`,
+  ].join('\n');
+  const entries = parseMakeDryRunOutput(stdout, root, []);
+  assert.strictEqual(entries.length, 2);
+  assert.ok(entries[0].arguments.includes('-DRSP_FLAG=1'));
+  assert.ok(!entries[0].file.endsWith('qux.c'));
+  assert.ok(entries[1].directory.endsWith('drv/sub2'));
+});
+
+test('findCmakeDb & findProjectFiles: ignore root compile_commands.json and Makefile.in', async () => {
+  const { findCmakeDb, findProjectFiles } = await import('../out/projects.js');
+  const os = require('os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mkfind-'));
+  fs.writeFileSync(path.join(dir, 'compile_commands.json'), '[]');
+  fs.writeFileSync(path.join(dir, 'Makefile.in'), '');
+  fs.writeFileSync(path.join(dir, 'GNUmakefile'), '');
+  assert.strictEqual(findCmakeDb(dir).length, 0);
+  const found = findProjectFiles(dir);
+  assert.strictEqual(found.makefiles.length, 1);
+  assert.ok(found.makefiles[0].endsWith('GNUmakefile'));
+});
