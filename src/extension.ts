@@ -127,6 +127,12 @@ function makeLabel(mkPath: string, root: string): string {
   return (!rel || rel === '.') ? 'make' : `make:${rel}`;
 }
 
+function defaultMakeArgs(): string[] {
+  const a = vscode.workspace.getConfiguration('compiledb').get<string[]>('makeArgs', []);
+  if (a.length) return a;
+  return vscode.workspace.getConfiguration('embeddedCompiledb').get<string[]>('makeArgs', []);
+}
+
 function resolveMakefileConfig(
   mk: string,
   root: string,
@@ -148,8 +154,11 @@ function resolveMakefileConfig(
   }
   if (!allowAutoTrace) return { configs: [] };
 
-  const candidates: string[][] = [[]];
-  for (const t of extractMakefileTargets(mk)) candidates.push([t]);
+  const defArgs = defaultMakeArgs();
+  const candidates: string[][] = defArgs.length ? [defArgs, []] : [[]];
+  for (const t of extractMakefileTargets(mk)) {
+    if (!defArgs.length || defArgs[0] !== t) candidates.push([t]);
+  }
   let lastError: string | undefined;
 
   for (const args of candidates) {
@@ -163,9 +172,31 @@ function resolveMakefileConfig(
   return { configs: [], error: lastError };
 }
 
+let isGenerating = false;
+
 async function generate(clickedUri?: vscode.Uri): Promise<void> {
+  if (isGenerating) {
+    vscode.window.showInformationMessage('CompileDB: generation already in progress...');
+    return;
+  }
   const root = wsRoot();
   if (!root) { vscode.window.showWarningMessage('CompileDB: no workspace folder'); return; }
+  isGenerating = true;
+  statusBar.text = '$(sync~spin) CompileDB: generating...';
+  try {
+    await runGenerate(root, clickedUri);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    log(`Unhandled error in generate(): ${msg}`);
+    const act = await vscode.window.showErrorMessage(`CompileDB: generation failed — ${msg}`, 'Show Output');
+    if (act === 'Show Output') outLog.show(true);
+  } finally {
+    isGenerating = false;
+    updateStatus();
+  }
+}
+
+async function runGenerate(root: string, clickedUri?: vscode.Uri): Promise<void> {
   const [compiler, extra] = compilerAndExtra();
   log(`--- generate() start root="${root}" compiler="${compiler}" clicked="${clickedUri?.fsPath ?? ''}" ---`);
 

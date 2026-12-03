@@ -2,7 +2,7 @@
   "name": "compiledb",
   "displayName": "CompileDB",
   "description": "Generate compile_commands.json for embedded projects — Keil, IAR, PlatformIO, STM32CubeIDE/e2studio (.cproject), Makefile, CMake — so clangd gets real flags, with multi-config switching.",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "publisher": "MohamedHakeem",
   "license": "MIT",
   "icon": "icon.png",
@@ -40,6 +40,12 @@
           "items": { "type": "string" },
           "default": [],
           "description": "Extra flags appended to every generated entry (e.g. --target=arm-arm-none-eabi)"
+        },
+        "compiledb.makeArgs": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": [],
+          "description": "Default target/variable arguments passed to make -n -B -w (e.g. [\"all\", \"CONFIG=release\"])"
         },
         "compiledb.configurations": {
           "type": "array",
