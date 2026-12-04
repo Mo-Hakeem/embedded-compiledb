@@ -548,18 +548,19 @@ export function parseMakeDryRunOutput(
   const byFile = new Map<string, CompileDbEntry>();
   const joined = stdout.replace(/\\\r?\n/g, ' ');
 
-  const unwrapSubshell = (cmds: string[]): string[] => {
+  const unwrapSubshell = (cmds: string[], depth = 0): string[] => {
+    if (depth >= 4) return cmds;
     const out: string[] = [];
     for (const c of cmds) {
       const toks = tokenizeCmd(c.replace(/^\(\s*|\s*\)$/g, ''));
       if (toks.length >= 3) {
         const exe = path.basename(toks[0]).replace(/\.exe$/i, '').toLowerCase();
         if ((exe === 'sh' || exe === 'bash' || exe === 'ash' || exe === 'dash') && toks[1] === '-c') {
-          out.push(...unwrapSubshell(splitShellCommands(toks.slice(2).join(' '))));
+          out.push(...unwrapSubshell(splitShellCommands(toks.slice(2).join(' ')), depth + 1));
           continue;
         }
         if (exe === 'cmd' && toks[1].toLowerCase() === '/c') {
-          out.push(...unwrapSubshell(splitShellCommands(toks.slice(2).join(' '))));
+          out.push(...unwrapSubshell(splitShellCommands(toks.slice(2).join(' ')), depth + 1));
           continue;
         }
       }
