@@ -379,3 +379,18 @@ test('parseMakeDryRunOutput: tracks sh -c cd and pushd/popd directory changes', 
   assert.ok(entries[1].directory.endsWith('cpd/sub2'));
   assert.ok(entries[2].directory.endsWith('cpd'));
 });
+
+test('parseMakeDryRunOutput: tracks make --no-print-directory -C <dir> transitions', async () => {
+  const { parseMakeDryRunOutput } = await import('../out/projects.js');
+  const root = path.join('/repo', 'app_template', 'apps', 'cpd');
+  const stdout = [
+    `make --no-print-directory -C ../../zplatform all`,
+    `make --no-print-directory -C build -f /repo/Makefile.app.mk CONFIG=81332 all`,
+    `mlx16-gcc -c -I../include -I../../../../include ../src/app_idle.c -o obj/app_idle.o`,
+  ].join('\n');
+  const seen = [];
+  const entries = parseMakeDryRunOutput(stdout, root, [], (d, r) => seen.push(`${d}:${r}`));
+  assert.strictEqual(entries.length, 1);
+  assert.ok(entries[0].directory.endsWith('cpd/build'));
+  assert.ok(seen.some((s) => s.includes('cpd/build:make -C')));
+});

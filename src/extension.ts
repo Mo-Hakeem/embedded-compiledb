@@ -167,6 +167,8 @@ async function registerSingleConfig(root: string, c: CompileDbConfig): Promise<v
   // Drop stale 0-entry placeholders for the same source file and replace same-name entry
   const others = (existing?.configs ?? []).filter((x) => x.name !== c.name && !(x.entries === 0 && normPath(x.source) === normPath(c.source)));
   const suffix = `.${sanitize(c.name)}_${shortHash(c.name)}`;
+  const detectedDirs = [...new Set(c.entries.map((e) => e.directory || '(none)'))];
+  log(`[${c.name}] Detected working dir(s): ${detectedDirs.join(', ')} -> remapping to root "${root}"`);
   const remapped = remapEntriesToRoot(
     c.entries,
     root,
@@ -235,7 +237,7 @@ function resolveMakefileConfig(
 
   for (const args of candidates) {
     const traced = traceMakefile(mkDir, 'make', args, extra);
-    log(`traceMakefile cwd="${mkDir}" cmd="${traced.cmdLine}" exit=${traced.exitCode} stdoutLines=${traced.stdoutLines} entries=${traced.entries.length}${traced.error ? ' err=' + traced.error.slice(0, 160) : ''}`);
+    log(`traceMakefile cwd="${mkDir}" cmd="${traced.cmdLine}" exit=${traced.exitCode} stdoutLines=${traced.stdoutLines} entries=${traced.entries.length} dirs=[${(traced.detectedDirs ?? []).join('; ')}]${traced.error ? ' err=' + traced.error.slice(0, 160) : ''}`);
     if (traced.entries.length) {
       return { configs: [{ name: label, source: mk, kind: 'make', entries: traced.entries }] };
     }
@@ -611,6 +613,8 @@ async function runGenerate(root: string, clickedUri: vscode.Uri | undefined, all
   const written: { config: CompileDbConfig; file: string }[] = [];
   for (const c of usable) {
     const suffix = `.${sanitize(c.name)}_${shortHash(c.name)}`;
+    const detectedDirs = [...new Set(c.entries.map((e) => e.directory || '(none)'))];
+    log(`[${c.name}] Detected working dir(s): ${detectedDirs.join(', ')} -> remapping to root "${root}"`);
     const f = writeDb(
       store,
       remapEntriesToRoot(
@@ -754,6 +758,8 @@ async function switchConfig(): Promise<void> {
     try {
       const parsed = JSON.parse(fs.readFileSync(src, 'utf8'));
       if (Array.isArray(parsed)) {
+        const detectedDirs = [...new Set(parsed.map((e: CompileDbEntry) => e.directory || '(none)'))];
+        log(`[${pick.config!.name}] Cached entry dir(s): ${detectedDirs.join(', ')} -> remapping to root "${root}"`);
         const remapped = remapEntriesToRoot(
           parsed,
           root,

@@ -537,8 +537,14 @@ export function remapEntriesToRoot(
   return out;
 }
 
-export function parseMakeDryRunOutput(stdout: string, initialDir: string, extra: string[]): CompileDbEntry[] {
+export function parseMakeDryRunOutput(
+  stdout: string,
+  initialDir: string,
+  extra: string[],
+  onDirChange?: (dir: string, reason: string) => void
+): CompileDbEntry[] {
   const dirStack: string[] = [path.resolve(normalizeCygwinPath(initialDir))];
+  let activeSubMakeDir: string | null = null;
   const byFile = new Map<string, CompileDbEntry>();
   const joined = stdout.replace(/\\\r?\n/g, ' ');
 
@@ -566,22 +572,52 @@ export function parseMakeDryRunOutput(stdout: string, initialDir: string, extra:
     const line = rawLine.trim();
     if (!line || line.startsWith('#')) continue;
     const enterM = /^[^\s:]*(?:make(?:\.exe)?(?:\[\d+\])?):\s+Entering directory\s+[`'"]([^`'"]+)[`'"]/.exec(line);
-    if (enterM) { dirStack.push(path.resolve(normalizeCygwinPath(enterM[1]))); continue; }
+    if (enterM) {
+      activeSubMakeDir = null;
+      const d = path.resolve(normalizeCygwinPath(enterM[1]));
+      dirStack.push(d);
+      onDirChange?.(d.replace(/\\/g, '/'), 'Entering directory');
+      continue;
+    }
     const leaveM = /^[^\s:]*(?:make(?:\.exe)?(?:\[\d+\])?):\s+Leaving directory\s+[`'"]([^`'"]+)[`'"]/.exec(line);
-    if (leaveM) { if (dirStack.length > 1) dirStack.pop(); continue; }
+    if (leaveM) {
+      activeSubMakeDir = null;
+      if (dirStack.length > 1) dirStack.pop();
+      continue;
+    }
 
-    let curDir = dirStack[dirStack.length - 1];
+    let curDir = activeSubMakeDir ?? dirStack[dirStack.length - 1];
     const pushdStack: string[] = [];
     for (const cmd of unwrapSubshell(splitShellCommands(line))) {
       let tokens = tokenizeCmd(cmd.replace(/^\(\s*|\s*\)$/g, ''));
       if (!tokens.length) continue;
       const head = tokens[0].toLowerCase();
+      const headExe = path.basename(tokens[0]).replace(/\.exe$/i, '').toLowerCase();
+      if (/^(?:make|gmake|mingw32-make)(?:-[\d.]+)?$/.test(headExe)) {
+        let subC: string | undefined;
+        for (let i = 1; i < tokens.length; i++) {
+          const t = tokens[i];
+          if (t === '-C' && i + 1 < tokens.length) { subC = tokens[++i]; }
+          else if (t.startsWith('-C') && t.length > 2) { subC = t.slice(2); }
+          else if (t === '--directory' && i + 1 < tokens.length) { subC = tokens[++i]; }
+          else if (t.startsWith('--directory=')) { subC = t.slice('--directory='.length); }
+        }
+        if (subC) {
+          const subNorm = normalizeCygwinPath(subC);
+          const base = dirStack[dirStack.length - 1];
+          activeSubMakeDir = path.isAbsolute(subNorm) ? path.resolve(subNorm) : path.resolve(base, subNorm);
+          curDir = activeSubMakeDir;
+          onDirChange?.(curDir.replace(/\\/g, '/'), 'make -C');
+          continue;
+        }
+      }
       if ((head === 'cd' || head === 'pushd') && tokens.length >= 2) {
         const cdTarget = (tokens[1].toLowerCase() === '/d' && tokens.length >= 3) ? tokens[2] : tokens[1];
         if (cdTarget && !cdTarget.startsWith('-')) {
           if (head === 'pushd') pushdStack.push(curDir);
           const cdNorm = normalizeCygwinPath(cdTarget);
           curDir = path.isAbsolute(cdNorm) ? cdNorm : path.resolve(curDir, cdNorm);
+          onDirChange?.(curDir.replace(/\\/g, '/'), head);
           continue;
         }
       }
@@ -697,7 +733,7 @@ export function traceMakefile(
   command = 'make',
   args: string[] = [],
   extra: string[] = []
-): { entries: CompileDbEntry[]; error?: string; exitCode?: number | null; stdoutLines?: number; cmdLine?: string } {
+): { entries: CompileDbEntry[]; error?: string; exitCode?: number | null; stdoutLines?: number; cmdLine?: string; detectedDirs?: string[] } {
   const fullArgs = ['-n', '-B', '-w', ...args];
   const candidates = command === 'make' ? ['make', 'mingw32-make', 'gmake'] : [command];
   let cmdUsed = command;
@@ -733,13 +769,15 @@ export function traceMakefile(
   }
   const stdout = res.stdout || '';
   const stdoutLines = stdout ? stdout.split(/\r?\n/).length : 0;
-  const entries = parseMakeDryRunOutput(stdout, cwd, extra);
-  if (entries.length > 0) return { entries, exitCode: res.status, stdoutLines, cmdLine };
-  if (res.error) return { entries: [], error: res.error.message, exitCode: res.status, stdoutLines, cmdLine };
+  const dirSeen = new Set<string>();
+  const entries = parseMakeDryRunOutput(stdout, cwd, extra, (d, reason) => dirSeen.add(`${d} (${reason})`));
+  const detectedDirs = [...dirSeen];
+  if (entries.length > 0) return { entries, exitCode: res.status, stdoutLines, cmdLine, detectedDirs };
+  if (res.error) return { entries: [], error: res.error.message, exitCode: res.status, stdoutLines, cmdLine, detectedDirs };
   if (res.status !== 0) {
-    return { entries: [], error: (res.stderr || stdout || `exit code ${res.status}`).trim(), exitCode: res.status, stdoutLines, cmdLine };
+    return { entries: [], error: (res.stderr || stdout || `exit code ${res.status}`).trim(), exitCode: res.status, stdoutLines, cmdLine, detectedDirs };
   }
-  return { entries: [], exitCode: res.status, stdoutLines, cmdLine };
+  return { entries: [], exitCode: res.status, stdoutLines, cmdLine, detectedDirs };
 }
 
 // ---------- CMake / existing ----------
