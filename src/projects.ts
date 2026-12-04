@@ -406,6 +406,11 @@ function splitShellCommands(line: string): string[] {
       cur = '';
       bs = 0;
       i++;
+    } else if (ch === '|' && line[i + 1] === '|') {
+      if (cur.trim()) cmds.push(cur.trim());
+      cur = '';
+      bs = 0;
+      i++;
     } else {
       cur += ch;
       bs = (ch === '\\') ? bs + 1 : 0;
@@ -537,24 +542,52 @@ export function parseMakeDryRunOutput(stdout: string, initialDir: string, extra:
   const byFile = new Map<string, CompileDbEntry>();
   const joined = stdout.replace(/\\\r?\n/g, ' ');
 
+  const unwrapSubshell = (cmds: string[]): string[] => {
+    const out: string[] = [];
+    for (const c of cmds) {
+      const toks = tokenizeCmd(c.replace(/^\(\s*|\s*\)$/g, ''));
+      if (toks.length >= 3) {
+        const exe = path.basename(toks[0]).replace(/\.exe$/i, '').toLowerCase();
+        if ((exe === 'sh' || exe === 'bash' || exe === 'ash' || exe === 'dash') && toks[1] === '-c') {
+          out.push(...unwrapSubshell(splitShellCommands(toks.slice(2).join(' '))));
+          continue;
+        }
+        if (exe === 'cmd' && toks[1].toLowerCase() === '/c') {
+          out.push(...unwrapSubshell(splitShellCommands(toks.slice(2).join(' '))));
+          continue;
+        }
+      }
+      out.push(c);
+    }
+    return out;
+  };
+
   for (const rawLine of joined.split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line || line.startsWith('#')) continue;
-    const enterM = /^[^\s:]*(?:make(?:\.exe)?(?:\[\d+\])?):\s+Entering directory\s+[`']([^'`]+)['"]/.exec(line);
+    const enterM = /^[^\s:]*(?:make(?:\.exe)?(?:\[\d+\])?):\s+Entering directory\s+[`'"]([^`'"]+)[`'"]/.exec(line);
     if (enterM) { dirStack.push(path.resolve(normalizeCygwinPath(enterM[1]))); continue; }
-    const leaveM = /^[^\s:]*(?:make(?:\.exe)?(?:\[\d+\])?):\s+Leaving directory\s+[`']([^'`]+)['"]/.exec(line);
+    const leaveM = /^[^\s:]*(?:make(?:\.exe)?(?:\[\d+\])?):\s+Leaving directory\s+[`'"]([^`'"]+)[`'"]/.exec(line);
     if (leaveM) { if (dirStack.length > 1) dirStack.pop(); continue; }
 
     let curDir = dirStack[dirStack.length - 1];
-    for (const cmd of splitShellCommands(line)) {
+    const pushdStack: string[] = [];
+    for (const cmd of unwrapSubshell(splitShellCommands(line))) {
       let tokens = tokenizeCmd(cmd.replace(/^\(\s*|\s*\)$/g, ''));
-      if (tokens.length >= 2 && tokens[0].toLowerCase() === 'cd') {
+      if (!tokens.length) continue;
+      const head = tokens[0].toLowerCase();
+      if ((head === 'cd' || head === 'pushd') && tokens.length >= 2) {
         const cdTarget = (tokens[1].toLowerCase() === '/d' && tokens.length >= 3) ? tokens[2] : tokens[1];
         if (cdTarget && !cdTarget.startsWith('-')) {
+          if (head === 'pushd') pushdStack.push(curDir);
           const cdNorm = normalizeCygwinPath(cdTarget);
           curDir = path.isAbsolute(cdNorm) ? cdNorm : path.resolve(curDir, cdNorm);
           continue;
         }
+      }
+      if (head === 'popd') {
+        if (pushdStack.length) curDir = pushdStack.pop()!;
+        continue;
       }
       while (tokens.length > 1 && (/^[A-Za-z_]\w*=/.test(tokens[0]) || /^(ccache|sccache|distcc|time|env)$/i.test(path.basename(tokens[0]).replace(/\.exe$/i, '')))) {
         const w = path.basename(tokens[0]).replace(/\.exe$/i, '').toLowerCase();

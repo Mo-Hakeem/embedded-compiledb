@@ -365,3 +365,17 @@ test('normalizeCygwinPath & remapEntriesToRoot: converts /cygdrive paths and rep
 
   fs.rmSync(tmp, { recursive: true, force: true });
 });
+
+test('parseMakeDryRunOutput: tracks sh -c cd and pushd/popd directory changes', async () => {
+  const { parseMakeDryRunOutput } = await import('../out/projects.js');
+  const root = path.join('/repo', 'apps', 'cpd');
+  const stdout = [
+    `sh -c "cd sub1 && mlx16-gcc -c src/a.c -I../inc -o obj/a.o"`,
+    `pushd sub2 && mlx16-gcc -c b.c -o b.o && popd && mlx16-gcc -c c.c -o c.o`,
+  ].join('\n');
+  const entries = parseMakeDryRunOutput(stdout, root, []);
+  assert.strictEqual(entries.length, 3);
+  assert.ok(entries[0].directory.endsWith('cpd/sub1'));
+  assert.ok(entries[1].directory.endsWith('cpd/sub2'));
+  assert.ok(entries[2].directory.endsWith('cpd'));
+});

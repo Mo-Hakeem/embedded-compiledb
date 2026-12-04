@@ -7,14 +7,16 @@ import {
   parseEwp, parseMakeDryRunOutput, parseMakefile, parsePlatformIO, parseUvprojx, remapEntriesToRoot, sanitize, traceMakefile, writeDb,
 } from './projects';
 
-let outLog: vscode.OutputChannel;
+let outLog: vscode.LogOutputChannel;
 function log(msg: string): void {
-  const ts = new Date().toISOString().slice(11, 23);
-  outLog?.appendLine(`[${ts}] ${msg}`);
+  outLog?.info(msg);
+}
+function logWarn(msg: string): void {
+  outLog?.warn(msg);
 }
 function logErr(ctx: string, err: unknown): void {
   const msg = err instanceof Error ? `${err.message}\n${err.stack ?? ''}` : String(err);
-  log(`ERROR [${ctx}]: ${msg}`);
+  outLog?.error(`[${ctx}] ${msg}`);
 }
 
 interface CustomPreset {
@@ -168,8 +170,8 @@ async function registerSingleConfig(root: string, c: CompileDbConfig): Promise<v
   const remapped = remapEntriesToRoot(
     c.entries,
     root,
-    (msg) => log(`[${c.name}] ${msg}`),
-    (checked, missing) => log(`[${c.name}] Path check: ${checked} unique path(s) checked, ${missing} missing`)
+    (msg) => logWarn(`[${c.name}] ${msg}`),
+    (checked, missing) => (missing > 0 ? logWarn : log)(`[${c.name}] Path check: ${checked} unique path(s) checked, ${missing} missing`)
   );
   const writtenFile = writeDb(store, remapped, suffix);
   const rootDb = path.join(root, 'compile_commands.json');
@@ -614,8 +616,8 @@ async function runGenerate(root: string, clickedUri: vscode.Uri | undefined, all
       remapEntriesToRoot(
         c.entries,
         root,
-        (msg) => log(`[${c.name}] ${msg}`),
-        (checked, missing) => log(`[${c.name}] Path check: ${checked} unique path(s) checked, ${missing} missing`)
+        (msg) => logWarn(`[${c.name}] ${msg}`),
+        (checked, missing) => (missing > 0 ? logWarn : log)(`[${c.name}] Path check: ${checked} unique path(s) checked, ${missing} missing`)
       ),
       suffix
     );
@@ -755,8 +757,8 @@ async function switchConfig(): Promise<void> {
         const remapped = remapEntriesToRoot(
           parsed,
           root,
-          (msg) => log(`[${pick.config!.name}] ${msg}`),
-          (checked, missing) => log(`[${pick.config!.name}] Path check: ${checked} unique path(s) checked, ${missing} missing`)
+          (msg) => logWarn(`[${pick.config!.name}] ${msg}`),
+          (checked, missing) => (missing > 0 ? logWarn : log)(`[${pick.config!.name}] Path check: ${checked} unique path(s) checked, ${missing} missing`)
         );
         const body = JSON.stringify(remapped, null, 2) + '\n';
         fs.writeFileSync(src, body, 'utf8');
@@ -1081,7 +1083,7 @@ async function showPanel(): Promise<void> {
 export function activate(context: vscode.ExtensionContext) {
   extContext = context;
   contextGlobalState = context.globalState;
-  outLog = vscode.window.createOutputChannel('CompileDB');
+  outLog = vscode.window.createOutputChannel('CompileDB', { log: true });
   context.subscriptions.push(outLog);
   statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 50);
   statusBar.command = 'compiledb.switchConfig';
@@ -1098,7 +1100,8 @@ export function activate(context: vscode.ExtensionContext) {
     vscode.commands.registerCommand('compiledb.showPanel', showPanel),
     vscode.commands.registerCommand('compiledb.showLogs', () => outLog.show(true)),
   );
-  log(`CompileDB activated (storage="${context.globalStorageUri.fsPath}")`);
+  const extVersion = String(context.extension?.packageJSON?.version ?? 'unknown');
+  log(`CompileDB v${extVersion} activated (platform=${process.platform}, storage="${context.globalStorageUri.fsPath}")`);
   const watcher = vscode.workspace.createFileSystemWatcher('**/{Makefile,Makefile.*,makefile,makefile.*,GNUmakefile,*.mk,*.uvprojx,*.ewp,platformio.ini,.cproject,compile_commands.json}');
   let rescanTimer: ReturnType<typeof setTimeout> | undefined;
   const scheduleRescan = () => {
