@@ -12,6 +12,10 @@ function log(msg: string): void {
   const ts = new Date().toISOString().slice(11, 23);
   outLog?.appendLine(`[${ts}] ${msg}`);
 }
+function logErr(ctx: string, err: unknown): void {
+  const msg = err instanceof Error ? `${err.message}\n${err.stack ?? ''}` : String(err);
+  log(`ERROR [${ctx}]: ${msg}`);
+}
 
 interface CustomPreset {
   name: string;
@@ -146,11 +150,13 @@ function readManifest(dir: string): Manifest | null {
 
 // remove DBs/manifests written by older versions at the workspace root
 function cleanLegacyRoot(root: string): void {
-  for (const f of fs.readdirSync(root)) {
-    if (/^compile_commands\..+\.json$/.test(f) || f === 'compiledb.manifest.json') {
-      try { fs.unlinkSync(path.join(root, f)); } catch { /* ignore */ }
+  try {
+    for (const f of fs.readdirSync(root)) {
+      if (/^compile_commands\..+\.json$/.test(f) || f === 'compiledb.manifest.json') {
+        try { fs.unlinkSync(path.join(root, f)); } catch { /* ignore */ }
+      }
     }
-  }
+  } catch (err) { logErr('cleanLegacyRoot', err); }
 }
 
 async function registerSingleConfig(root: string, c: CompileDbConfig): Promise<void> {
@@ -172,6 +178,7 @@ async function registerSingleConfig(root: string, c: CompileDbConfig): Promise<v
   fs.writeFileSync(path.join(store, 'compiledb.manifest.json'), JSON.stringify(manifest, null, 2) + '\n', 'utf8');
   await contextGlobalState.update(stateKey(root), c.name);
   updateStatus(c.name);
+  log(`registerSingleConfig: active="${c.name}" kind="${c.kind}" entries=${c.entries.length} source="${c.source}" storeFile="${writtenFile}" rootDb="${rootDb}" totalConfigs=${manifest.configs.length}`);
   vscode.window.showInformationMessage(`CompileDB: ${c.name} (${c.entries.length} entries) → ${rootDb}`);
 }
 
@@ -463,25 +470,35 @@ async function runGenerate(root: string, clickedUri: vscode.Uri | undefined, all
   const configs: CompileDbConfig[] = [];
 
   for (const f of found.uvprojx) {
-    const xml = fs.readFileSync(f, 'utf8');
-    const dir = path.dirname(f);
-    configs.push(...parseUvprojx(xml, dir, compiler, extra)
-      .map((c) => ({ ...c, source: f })));
+    try {
+      const xml = fs.readFileSync(f, 'utf8');
+      const res = parseUvprojx(xml, path.dirname(f), compiler, extra).map((c) => ({ ...c, source: f }));
+      log(`parseUvprojx("${f}") -> ${res.length} target(s): ${res.map((c) => `${c.name}(${c.entries.length})`).join(', ')}`);
+      configs.push(...res);
+    } catch (err) { logErr(`parseUvprojx(${f})`, err); }
   }
   for (const f of found.ewp) {
-    const xml = fs.readFileSync(f, 'utf8');
-    configs.push(...parseEwp(xml, path.dirname(f), compiler, extra)
-      .map((c) => ({ ...c, source: f })));
+    try {
+      const xml = fs.readFileSync(f, 'utf8');
+      const res = parseEwp(xml, path.dirname(f), compiler, extra).map((c) => ({ ...c, source: f }));
+      log(`parseEwp("${f}") -> ${res.length} config(s): ${res.map((c) => `${c.name}(${c.entries.length})`).join(', ')}`);
+      configs.push(...res);
+    } catch (err) { logErr(`parseEwp(${f})`, err); }
   }
   for (const p of found.pio) {
-    configs.push(...parsePlatformIO(path.dirname(p), compiler, extra));
+    try {
+      const res = parsePlatformIO(path.dirname(p), compiler, extra);
+      log(`parsePlatformIO("${p}") -> ${res.length} env(s): ${res.map((c) => `${c.name}(${c.entries.length})`).join(', ')}`);
+      configs.push(...res);
+    } catch (err) { logErr(`parsePlatformIO(${p})`, err); }
   }
   for (const f of found.cproject) {
-    const xml = fs.readFileSync(f, 'utf8');
-    const dir = path.dirname(f);
-    // .cproject lives at project root; workspace root is best-effort parent
-    configs.push(...parseCproject(xml, dir, root, compiler, extra)
-      .map((c) => ({ ...c, source: f })));
+    try {
+      const xml = fs.readFileSync(f, 'utf8');
+      const res = parseCproject(xml, path.dirname(f), root, compiler, extra).map((c) => ({ ...c, source: f }));
+      log(`parseCproject("${f}") -> ${res.length} config(s): ${res.map((c) => `${c.name}(${c.entries.length})`).join(', ')}`);
+      configs.push(...res);
+    } catch (err) { logErr(`parseCproject(${f})`, err); }
   }
   const presets = getPresets(root);
   const presetErrors: string[] = [];
@@ -491,6 +508,7 @@ async function runGenerate(root: string, clickedUri: vscode.Uri | undefined, all
     const cwd = resolveWsPath(p.workingDirectory, root);
     presetDefaultMks.add(normPath(path.join(cwd, 'Makefile')));
     const pr = runPreset(p, root, extra);
+    log(`runPreset("${p.name}") type=${p.type ?? 'makefile'} cwd="${cwd}" cmd="${p.command || 'make'}" args=${JSON.stringify(p.args || [])} -> entries=${pr.entries.length}${pr.error ? ' err=' + pr.error.slice(0, 140) : ''}`);
     if (pr.entries.length) {
       configs.push({ name: p.name, source: pr.source, kind: 'make', entries: pr.entries });
     } else if (pr.error) {
@@ -616,99 +634,115 @@ async function runGenerate(root: string, clickedUri: vscode.Uri | undefined, all
 }
 
 async function rescanWorkspace(silent = false): Promise<void> {
-  if (isGenerating) return;
+  if (isGenerating) { log('rescanWorkspace skipped (isGenerating=true)'); return; }
   const root = wsRoot();
   if (!root) return;
-  const store = storeDir(root);
-  const existing = readManifest(store);
-  const found = findProjectFiles(root);
-  const cmakeDbs = findCmakeDb(root);
-  const presets = getPresets(root);
-  const presetNames = new Set(presets.map((p) => p.name));
-  const presetDefaultMks = new Set(presets.map((p) => normPath(path.join(resolveWsPath(p.workingDirectory, root), 'Makefile'))));
-  log(`rescanWorkspace: uvprojx=${found.uvprojx.length} ewp=${found.ewp.length} pio=${found.pio.length} cproject=${found.cproject.length} makefiles=${found.makefiles.length} cmake=${cmakeDbs.length} presets=${presets.length}`);
+  try {
+    const store = storeDir(root);
+    const existing = readManifest(store);
+    const found = findProjectFiles(root);
+    const cmakeDbs = findCmakeDb(root);
+    const presets = getPresets(root);
+    const presetNames = new Set(presets.map((p) => p.name));
+    const presetDefaultMks = new Set(presets.map((p) => normPath(path.join(resolveWsPath(p.workingDirectory, root), 'Makefile'))));
+    log(`rescanWorkspace(root="${root}"): uvprojx=${found.uvprojx.length} ewp=${found.ewp.length} pio=${found.pio.length} cproject=${found.cproject.length} makefiles=${found.makefiles.length} cmake=${cmakeDbs.length} presets=${presets.length}`);
 
-  // Keep built entries whose source exists (or active presets); drop deleted presets (entries === 0 or source was a preset Makefile)
-  const kept = (existing?.configs ?? []).filter((c) => {
-    if (presetNames.has(c.name)) return true;
-    if (c.entries === 0) return false;
-    if (c.kind === 'make' && !fs.existsSync(c.source)) return false;
-    return fs.existsSync(c.source);
-  });
-  const bySource = new Set(kept.map((c) => normPath(c.source)));
-  const discovered: ManifestConfig[] = [...kept];
+    // Keep built entries whose source exists (or active presets); drop deleted presets
+    const kept = (existing?.configs ?? []).filter((c) => {
+      if (presetNames.has(c.name)) return true;
+      if (c.entries === 0) return false;
+      if (c.kind === 'make' && !fs.existsSync(c.source)) return false;
+      return fs.existsSync(c.source);
+    });
+    const bySource = new Set(kept.map((c) => normPath(c.source)));
+    const discovered: ManifestConfig[] = [...kept];
 
-  for (const p of presets) {
-    if (!p?.name || discovered.some((c) => c.name === p.name)) continue;
-    const cwd = resolveWsPath(p.workingDirectory, root);
-    discovered.push({ name: p.name, kind: p.type === 'custom' ? 'custom' : 'make', source: path.join(cwd, 'Makefile'), file: '', entries: 0 });
-  }
-  for (const mk of found.makefiles) {
-    if (!bySource.has(normPath(mk)) && !presetDefaultMks.has(normPath(mk))) {
-      discovered.push({ name: makeLabel(mk, root), kind: 'make', source: mk, file: '', entries: 0 });
+    for (const p of presets) {
+      if (!p?.name || discovered.some((c) => c.name === p.name)) continue;
+      const cwd = resolveWsPath(p.workingDirectory, root);
+      discovered.push({ name: p.name, kind: p.type === 'custom' ? 'custom' : 'make', source: path.join(cwd, 'Makefile'), file: '', entries: 0 });
     }
-  }
-  const addIde = (files: string[], kind: string) => {
-    for (const f of files) {
-      if (!bySource.has(normPath(f))) {
-        const rel = path.relative(root, path.dirname(f)).replace(/\\/g, '/');
-        const label = `${kind}:${rel && rel !== '.' ? rel : path.basename(f)}`;
-        discovered.push({ name: label, kind, source: f, file: '', entries: 0 });
+    for (const mk of found.makefiles) {
+      if (!bySource.has(normPath(mk)) && !presetDefaultMks.has(normPath(mk))) {
+        discovered.push({ name: makeLabel(mk, root), kind: 'make', source: mk, file: '', entries: 0 });
       }
     }
-  };
-  addIde(found.uvprojx, 'keil');
-  addIde(found.ewp, 'iar');
-  addIde(found.pio, 'platformio');
-  addIde(found.cproject, 'cdt');
-  addIde(cmakeDbs, 'cmake');
+    const addIde = (files: string[], kind: string) => {
+      for (const f of files) {
+        if (!bySource.has(normPath(f))) {
+          const rel = path.relative(root, path.dirname(f)).replace(/\\/g, '/');
+          const label = `${kind}:${rel && rel !== '.' ? rel : path.basename(f)}`;
+          discovered.push({ name: label, kind, source: f, file: '', entries: 0 });
+        }
+      }
+    };
+    addIde(found.uvprojx, 'keil');
+    addIde(found.ewp, 'iar');
+    addIde(found.pio, 'platformio');
+    addIde(found.cproject, 'cdt');
+    addIde(cmakeDbs, 'cmake');
 
-  const active = existing?.active && discovered.some((c) => c.name === existing.active) ? existing.active : '';
-  if (discovered.length || existing) {
-    fs.writeFileSync(path.join(store, 'compiledb.manifest.json'), JSON.stringify({ active, configs: discovered }, null, 2) + '\n', 'utf8');
-  }
-  await contextGlobalState.update(stateKey(root), active || undefined);
-  updateStatus(active || undefined);
-  refreshOpenPanel(root);
-  if (!silent) {
-    vscode.window.showInformationMessage(`CompileDB: found ${found.makefiles.length} Makefile(s), ${found.uvprojx.length + found.ewp.length + found.pio.length + found.cproject.length} IDE project(s)`);
+    const active = existing?.active && discovered.some((c) => c.name === existing.active) ? existing.active : '';
+    if (discovered.length || existing) {
+      fs.writeFileSync(path.join(store, 'compiledb.manifest.json'), JSON.stringify({ active, configs: discovered }, null, 2) + '\n', 'utf8');
+    }
+    await contextGlobalState.update(stateKey(root), active || undefined);
+    updateStatus(active || undefined);
+    refreshOpenPanel(root);
+    log(`rescanWorkspace done: discovered=${discovered.length} active="${active}"`);
+    if (!silent) {
+      vscode.window.showInformationMessage(`CompileDB: found ${found.makefiles.length} Makefile(s), ${found.uvprojx.length + found.ewp.length + found.pio.length + found.cproject.length} IDE project(s)`);
+    }
+  } catch (err) {
+    logErr('rescanWorkspace', err);
+    if (!silent) {
+      const act = await vscode.window.showErrorMessage(`CompileDB: rescan failed — ${String(err)}`, 'Show Output');
+      if (act === 'Show Output') outLog.show(true);
+    }
   }
 }
 
 async function switchConfig(): Promise<void> {
-  const root = wsRoot();
-  if (!root) return;
-  const store = storeDir(root);
-  const manifest = readManifest(store);
-  const items: Array<vscode.QuickPickItem & { config?: ManifestConfig; action?: 'rescan' | 'genAll' }> = [
-    ...(manifest?.configs ?? []).map((c) => ({
-      label: `${c.name === manifest?.active ? '$(check) ' : ''}${c.name}`,
-      description: `${c.kind} · ${c.entries ? c.entries + ' entries' : 'not generated yet'}`,
-      config: c,
-    })),
-    { label: '$(refresh) Rescan Workspace Projects', description: 'Refresh discovered Makefiles & IDE projects', action: 'rescan' },
-    { label: '$(layers) Generate for All Configurations', description: 'Run generation across all discovered configs', action: 'genAll' },
-  ];
-  const pick = await vscode.window.showQuickPick(items, { placeHolder: 'Active compile DB for clangd' });
-  if (!pick) return;
-  if (pick.action === 'rescan') { await rescanWorkspace(false); return; }
-  if (pick.action === 'genAll') { await generateAll(); return; }
-  if (!pick.config || !manifest) return;
-  const src = pick.config.file ? path.join(store, pick.config.file) : '';
-  if (!src || !fs.existsSync(src) || fs.statSync(src).isDirectory()) {
-    await runSinglePickGenerate(root, pick.config);
-    return;
-  }
   try {
+    const root = wsRoot();
+    if (!root) { log('switchConfig: no workspace root'); return; }
+    const store = storeDir(root);
+    const manifest = readManifest(store);
+    log(`switchConfig(root="${root}"): manifestConfigs=${manifest?.configs.length ?? 0} active="${manifest?.active ?? ''}"`);
+    const items: Array<vscode.QuickPickItem & { config?: ManifestConfig; action?: 'rescan' | 'genAll' | 'logs' }> = [
+      ...(manifest?.configs ?? []).map((c) => ({
+        label: `${c.name === manifest?.active ? '$(check) ' : ''}${c.name}`,
+        description: `${c.kind} · ${c.entries ? c.entries + ' entries' : 'not generated yet'}`,
+        config: c,
+      })),
+      { label: '$(refresh) Rescan Workspace Projects', description: 'Refresh discovered Makefiles & IDE projects', action: 'rescan' },
+      { label: '$(layers) Generate for All Configurations', description: 'Run generation across all discovered configs', action: 'genAll' },
+      { label: '$(output) Show CompileDB Output Logs', description: 'Open the CompileDB output channel', action: 'logs' },
+    ];
+    const pick = await vscode.window.showQuickPick(items, { placeHolder: 'Active compile DB for clangd' });
+    if (!pick) { log('switchConfig: cancelled by user'); return; }
+    if (pick.action === 'rescan') { await rescanWorkspace(false); return; }
+    if (pick.action === 'genAll') { await generateAll(); return; }
+    if (pick.action === 'logs') { outLog.show(true); return; }
+    if (!pick.config || !manifest) return;
+    const src = pick.config.file ? path.join(store, pick.config.file) : '';
+    log(`switchConfig selected: name="${pick.config.name}" kind="${pick.config.kind}" source="${pick.config.source}" dbFile="${src}"`);
+    if (!src || !fs.existsSync(src) || fs.statSync(src).isDirectory()) {
+      await runSinglePickGenerate(root, pick.config);
+      return;
+    }
     fs.copyFileSync(src, path.join(root, 'compile_commands.json'));
     manifest.active = pick.config.name;
     fs.writeFileSync(path.join(store, 'compiledb.manifest.json'), JSON.stringify(manifest, null, 2) + '\n', 'utf8');
     await contextGlobalState.update(stateKey(root), pick.config.name);
     updateStatus(pick.config.name);
     refreshOpenPanel(root);
+    log(`switchConfig applied: active="${pick.config.name}"`);
     vscode.window.showInformationMessage(`CompileDB: active config → ${pick.config.name}`);
   } catch (err) {
-    vscode.window.showErrorMessage(`CompileDB: failed to switch config — ${String(err)}`);
+    logErr('switchConfig', err);
+    const act = await vscode.window.showErrorMessage(`CompileDB: switch failed — ${String(err)}`, 'Show Output');
+    if (act === 'Show Output') outLog.show(true);
   }
 }
 
@@ -1034,7 +1068,9 @@ export function activate(context: vscode.ExtensionContext) {
     vscode.commands.registerCommand('compiledb.ensureCMake', ensureCMake),
     vscode.commands.registerCommand('compiledb.writeCompileFlags', writeCompileFlags),
     vscode.commands.registerCommand('compiledb.showPanel', showPanel),
+    vscode.commands.registerCommand('compiledb.showLogs', () => outLog.show(true)),
   );
+  log(`CompileDB activated (storage="${context.globalStorageUri.fsPath}")`);
   const watcher = vscode.workspace.createFileSystemWatcher('**/{Makefile,Makefile.*,makefile,makefile.*,GNUmakefile,*.mk,*.uvprojx,*.ewp,platformio.ini,.cproject,compile_commands.json}');
   let rescanTimer: ReturnType<typeof setTimeout> | undefined;
   const scheduleRescan = () => {
