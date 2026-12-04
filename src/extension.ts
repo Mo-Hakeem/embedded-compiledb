@@ -731,15 +731,16 @@ async function switchConfig(): Promise<void> {
     const manifest = readManifest(store);
     log(`switchConfig(root="${root}"): manifestConfigs=${manifest?.configs.length ?? 0} active="${manifest?.active ?? ''}"`);
     const items: Array<vscode.QuickPickItem & { config?: ManifestConfig; action?: 'genActive' | 'rescan' | 'genAll' | 'logs' }> = [
+      { label: '$(gear) Generate Active Configuration', description: manifest?.active ? `Regenerate ${manifest.active}` : 'Regenerate compile_commands.json', action: 'genActive' },
+      { label: '$(refresh) Rescan Workspace Projects', description: 'Refresh discovered Makefiles & IDE projects', action: 'rescan' },
+      { label: '$(output) Show CompileDB Output Logs', description: 'Open the CompileDB output channel', action: 'logs' },
+      { label: '$(layers) Generate for All Configurations', description: 'Run generation across all discovered configs', action: 'genAll' },
+      { label: 'Configurations', kind: vscode.QuickPickItemKind.Separator },
       ...(manifest?.configs ?? []).map((c) => ({
         label: `${c.name === manifest?.active ? '$(check) ' : ''}${c.name}`,
         description: `${c.kind} · ${c.entries ? c.entries + ' entries' : 'not generated yet'}`,
         config: c,
       })),
-      { label: '$(gear) Generate Active Configuration', description: 'Regenerate compile_commands.json for active config', action: 'genActive' },
-      { label: '$(refresh) Rescan Workspace Projects', description: 'Refresh discovered Makefiles & IDE projects', action: 'rescan' },
-      { label: '$(layers) Generate for All Configurations', description: 'Run generation across all discovered configs', action: 'genAll' },
-      { label: '$(output) Show CompileDB Output Logs', description: 'Open the CompileDB output channel', action: 'logs' },
     ];
     const pick = await vscode.window.showQuickPick(items, { placeHolder: 'Active compile DB for clangd' });
     if (!pick) { log('switchConfig: cancelled by user'); return; }

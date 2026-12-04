@@ -590,6 +590,11 @@ export function parseMakeDryRunOutput(
     const pushdStack: string[] = [];
     for (const cmd of unwrapSubshell(splitShellCommands(line))) {
       let tokens = tokenizeCmd(cmd.replace(/^\(\s*|\s*\)$/g, ''));
+      while (tokens.length > 1 && (/^[A-Za-z_]\w*=/.test(tokens[0]) || /^(ccache|sccache|distcc|time|env)$/i.test(path.basename(tokens[0]).replace(/\.exe$/i, '')))) {
+        const w = path.basename(tokens[0]).replace(/\.exe$/i, '').toLowerCase();
+        tokens = tokens.slice(1);
+        if ((w === 'env' || w === 'time') && tokens.length > 1 && tokens[0].startsWith('-')) tokens = tokens.slice(1);
+      }
       if (!tokens.length) continue;
       const head = tokens[0].toLowerCase();
       const headExe = path.basename(tokens[0]).replace(/\.exe$/i, '').toLowerCase();
@@ -624,11 +629,6 @@ export function parseMakeDryRunOutput(
       if (head === 'popd') {
         if (pushdStack.length) curDir = pushdStack.pop()!;
         continue;
-      }
-      while (tokens.length > 1 && (/^[A-Za-z_]\w*=/.test(tokens[0]) || /^(ccache|sccache|distcc|time|env)$/i.test(path.basename(tokens[0]).replace(/\.exe$/i, '')))) {
-        const w = path.basename(tokens[0]).replace(/\.exe$/i, '').toLowerCase();
-        tokens = tokens.slice(1);
-        if ((w === 'env' || w === 'time') && tokens.length > 1 && tokens[0].startsWith('-')) tokens = tokens.slice(1);
       }
       if (!tokens.length || !isCompilerExe(tokens[0])) continue;
       // Skip dependency-only / preprocess-only calls so they don't overwrite real -c entries

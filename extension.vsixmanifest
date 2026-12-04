@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <PackageManifest Version="2.0.0" xmlns="http://schemas.microsoft.com/developer/vsx-schema/2011" xmlns:d="http://schemas.microsoft.com/developer/vsx-schema-design/2011">
   <Metadata>
-    <Identity Language="en-US" Id="compiledb" Version="0.3.7" Publisher="MohamedHakeem" />
+    <Identity Language="en-US" Id="compiledb" Version="0.3.8" Publisher="MohamedHakeem" />
     <DisplayName>CompileDB</DisplayName>
     <Description xml:space="preserve">Generate compile_commands.json for embedded projects — Keil .uvprojx, IAR .ewp, PlatformIO, STM32CubeIDE/e2studio .cproject, Makefile, CMake — so clangd gets real compile flags, with multi-config switching and a projects panel.</Description>
     <Tags>compile_commands,clangd,keil,iar,platformio,stm32,cubeide,e2studio,renesas,makefile,cmake,embedded</Tags>

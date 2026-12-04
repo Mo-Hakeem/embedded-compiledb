@@ -2,7 +2,7 @@
   "name": "compiledb",
   "displayName": "CompileDB",
   "description": "Generate compile_commands.json for embedded projects — Keil, IAR, PlatformIO, STM32CubeIDE/e2studio (.cproject), Makefile, CMake — so clangd gets real flags, with multi-config switching.",
-  "version": "0.3.7",
+  "version": "0.3.8",
   "publisher": "MohamedHakeem",
   "license": "MIT",
   "icon": "icon.png",
