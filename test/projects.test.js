@@ -394,3 +394,36 @@ test('parseMakeDryRunOutput: tracks make --no-print-directory -C <dir> transitio
   assert.ok(entries[0].directory.endsWith('cpd/build'));
   assert.ok(seen.some((s) => s.includes('cpd/build:make -C')));
 });
+
+test('sanitizeClangdEntries: strips vendor-specific MCU flags while keeping standard flags', async () => {
+  const { sanitizeClangdEntries } = await import('../out/projects.js');
+  const res = sanitizeClangdEntries([
+    {
+      directory: '/repo',
+      file: '/repo/src/app_idle.c',
+      arguments: [
+        'mlx16-gcc',
+        '-c',
+        '-mlx16-fx',
+        '-mram-align-word',
+        '-mdpage-explicit',
+        '-mfix-dcc1293',
+        '-Os',
+        '-std=gnu99',
+        '-DCHIP_PACKAGE=QFN24',
+        '-I/repo/inc',
+        '/repo/src/app_idle.c',
+      ],
+    },
+  ], '/repo');
+  const args = res.entries[0].arguments;
+  assert.strictEqual(args[0], 'mlx16-gcc');
+  assert.ok(!args.includes('-mlx16-fx'));
+  assert.ok(!args.includes('-mram-align-word'));
+  assert.ok(!args.includes('-mdpage-explicit'));
+  assert.ok(!args.includes('-mfix-dcc1293'));
+  assert.ok(args.includes('-Os'));
+  assert.ok(args.includes('-std=gnu99'));
+  assert.ok(args.includes('-DCHIP_PACKAGE=QFN24'));
+  assert.strictEqual(res.strippedFlags.length, 4);
+});

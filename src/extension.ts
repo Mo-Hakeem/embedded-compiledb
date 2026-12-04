@@ -4,7 +4,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import {
   CompileDbConfig, CompileDbEntry, extractMakefileTargets, findCmakeDb, findProjectFiles, parseCproject,
-  parseEwp, parseMakeDryRunOutput, parseMakefile, parsePlatformIO, parseUvprojx, remapEntriesToRoot, sanitize, traceMakefile, writeDb,
+  parseEwp, parseMakeDryRunOutput, parseMakefile, parsePlatformIO, parseUvprojx, remapEntriesToRoot, sanitize, sanitizeClangdEntries, traceMakefileAsync, writeDb,
 } from './projects';
 
 let outLog: vscode.LogOutputChannel;
@@ -175,7 +175,10 @@ async function registerSingleConfig(root: string, c: CompileDbConfig): Promise<v
     (msg) => logWarn(`[${c.name}] ${msg}`),
     (checked, missing) => (missing > 0 ? logWarn : log)(`[${c.name}] Path check: ${checked} unique path(s) checked, ${missing} missing`)
   );
-  const writtenFile = writeDb(store, remapped, suffix);
+  const sanitized = sanitizeClangdEntries(remapped, root);
+  if (sanitized.strippedFlags.length) log(`[${c.name}] Stripped unsupported clangd flags: ${sanitized.strippedFlags.join(', ')}`);
+  if (sanitized.sysIncludes.length) log(`[${c.name}] Added compiler system includes: ${sanitized.sysIncludes.join(', ')}`);
+  const writtenFile = writeDb(store, sanitized.entries, suffix);
   const rootDb = path.join(root, 'compile_commands.json');
   fs.copyFileSync(writtenFile, rootDb);
   const manifest: Manifest = {
@@ -204,17 +207,19 @@ function defaultMakeArgs(root?: string): string[] {
   return vscode.workspace.getConfiguration('embeddedCompiledb', scope).get<string[]>('makeArgs', []);
 }
 
-function traceAndLog(
+async function traceAndLog(
   cwd: string,
   command = 'make',
   args: string[] = [],
   extra: string[] = []
-): ReturnType<typeof traceMakefile> {
+) {
   log(`traceMakefile start cwd="${cwd}" cmd="${command}" args=${JSON.stringify(args)}`);
   try {
-    const traced = traceMakefile(cwd, command, args, extra);
+    const traced = await traceMakefileAsync(cwd, command, args, extra, 180000, (sec, lines) => {
+      log(`traceMakefile running... ${sec}s elapsed, ${lines} stdout lines so far`);
+    });
     const msg = `traceMakefile cwd="${cwd}" cmd="${traced.cmdLine}" exit=${traced.exitCode} stdoutLines=${traced.stdoutLines} entries=${traced.entries.length} dirs=[${(traced.detectedDirs ?? []).join('; ')}]${traced.error ? ' err=' + traced.error.slice(0, 160) : ''}`;
-    if (traced.error && !traced.entries.length) logWarn(msg);
+    if (traced.error) logWarn(msg);
     else log(msg);
     return traced;
   } catch (err) {
@@ -223,14 +228,14 @@ function traceAndLog(
   }
 }
 
-function resolveMakefileConfig(
+async function resolveMakefileConfig(
   mk: string,
   root: string,
   compiler: string,
   extra: string[],
   allowAutoTrace = true,
   preferredArgs: string[] = []
-): { configs: CompileDbConfig[]; error?: string } {
+): Promise<{ configs: CompileDbConfig[]; error?: string }> {
   const mkDir = path.dirname(mk);
   const base = path.basename(mk);
   const fFlag = /^(?:makefile|gnumakefile)$/i.test(base) ? [] : ['-f', base];
@@ -260,7 +265,7 @@ function resolveMakefileConfig(
   let lastError: string | undefined;
 
   for (const args of candidates) {
-    const traced = traceAndLog(mkDir, 'make', args, extra);
+    const traced = await traceAndLog(mkDir, 'make', args, extra);
     if (traced.entries.length) {
       return { configs: [{ name: label, source: mk, kind: 'make', entries: traced.entries }] };
     }
@@ -328,7 +333,7 @@ async function generateAll(): Promise<boolean> {
   }
 }
 
-function runPreset(p: CustomPreset, root: string, extra: string[]): { entries: CompileDbEntry[]; source: string; error?: string } {
+async function runPreset(p: CustomPreset, root: string, extra: string[]): Promise<{ entries: CompileDbEntry[]; source: string; error?: string }> {
   const cwd = resolveWsPath(p.workingDirectory, root);
   const cmd = p.command || 'make';
   const args = Array.isArray(p.args) ? p.args : [];
@@ -337,7 +342,7 @@ function runPreset(p: CustomPreset, root: string, extra: string[]): { entries: C
     const entries = parseMakeDryRunOutput(res.stdout || '', cwd, extra);
     return { entries, source: cwd, error: res.error?.message || (res.status !== 0 && !entries.length ? (res.stderr || res.stdout || `exit ${res.status}`).trim() : undefined) };
   }
-  const traced = traceAndLog(cwd, cmd, args, extra);
+  const traced = await traceAndLog(cwd, cmd, args, extra);
   return { entries: traced.entries, source: path.join(cwd, 'Makefile'), error: traced.error };
 }
 
@@ -384,7 +389,7 @@ async function runGenerate(root: string, clickedUri: vscode.Uri | undefined, all
     const base = path.basename(targetPath);
     if (/^(?:GNUmakefile|Makefile(?:\.[^.]+)?|makefile(?:\.[^.]+)?)$|\.mk$/i.test(base)) {
       const mkDir = path.dirname(targetPath);
-      const res = resolveMakefileConfig(targetPath, root, compiler, extra, true);
+      const res = await resolveMakefileConfig(targetPath, root, compiler, extra, true);
       if (res.configs.length) {
         await registerSingleConfig(root, res.configs[0]);
         return true;
@@ -397,7 +402,7 @@ async function runGenerate(root: string, clickedUri: vscode.Uri | undefined, all
       if (rawArgs === undefined) return false;
       const args = splitQuotedArgs(rawArgs);
       const fFlag = /^(?:makefile|gnumakefile)$/i.test(base) ? [] : ['-f', base];
-      const traced = traceAndLog(mkDir, 'make', [...fFlag, ...args], extra);
+      const traced = await traceAndLog(mkDir, 'make', [...fFlag, ...args], extra);
       if (traced.entries.length) {
         const label = makeLabel(targetPath, root) + (args.length ? ` (${args.join(' ')})` : '');
         await registerSingleConfig(root, { name: label, source: targetPath, kind: 'make', entries: traced.entries });
@@ -437,7 +442,7 @@ async function runGenerate(root: string, clickedUri: vscode.Uri | undefined, all
     if (activeCfg) {
       const preset = getPresets(root).find((p) => p.name === activeCfg.name);
       if (preset) {
-        const pr = runPreset(preset, root, extra);
+        const pr = await runPreset(preset, root, extra);
         if (pr.entries.length) {
           await registerSingleConfig(root, { name: preset.name, source: pr.source, kind: 'make', entries: pr.entries });
           return true;
@@ -453,7 +458,7 @@ async function runGenerate(root: string, clickedUri: vscode.Uri | undefined, all
       if (activeCfg.kind === 'make' && fs.existsSync(activeCfg.source)) {
         const suffixArgsM = /\(([^)]+)\)$/.exec(activeCfg.name);
         const prefArgs = suffixArgsM ? splitQuotedArgs(suffixArgsM[1]) : [];
-        const res = resolveMakefileConfig(activeCfg.source, root, compiler, extra, true, prefArgs);
+        const res = await resolveMakefileConfig(activeCfg.source, root, compiler, extra, true, prefArgs);
         if (res.configs.length) {
           await registerSingleConfig(root, { ...res.configs[0], name: activeCfg.name });
           return true;
@@ -467,7 +472,7 @@ async function runGenerate(root: string, clickedUri: vscode.Uri | undefined, all
         const args = splitQuotedArgs(rawArgs);
         const base = path.basename(activeCfg.source);
         const fFlag = /^(?:makefile|gnumakefile)$/i.test(base) ? [] : ['-f', base];
-        const traced = traceAndLog(path.dirname(activeCfg.source), 'make', [...fFlag, ...args], extra);
+        const traced = await traceAndLog(path.dirname(activeCfg.source), 'make', [...fFlag, ...args], extra);
         if (traced.entries.length) {
           await registerSingleConfig(root, { name: activeCfg.name, source: activeCfg.source, kind: 'make', entries: traced.entries });
           return true;
@@ -542,7 +547,7 @@ async function runGenerate(root: string, clickedUri: vscode.Uri | undefined, all
     if (!p?.name) continue;
     const cwd = resolveWsPath(p.workingDirectory, root);
     presetDefaultMks.add(normPath(path.join(cwd, 'Makefile')));
-    const pr = runPreset(p, root, extra);
+    const pr = await runPreset(p, root, extra);
     log(`runPreset("${p.name}") type=${p.type ?? 'makefile'} cwd="${cwd}" cmd="${p.command || 'make'}" args=${JSON.stringify(p.args || [])} -> entries=${pr.entries.length}${pr.error ? ' err=' + pr.error.slice(0, 140) : ''}`);
     if (pr.entries.length) {
       configs.push({ name: p.name, source: pr.source, kind: 'make', entries: pr.entries });
@@ -553,7 +558,7 @@ async function runGenerate(root: string, clickedUri: vscode.Uri | undefined, all
 
   for (const mk of found.makefiles) {
     if (presetDefaultMks.has(normPath(mk))) continue;
-    const res = resolveMakefileConfig(mk, root, compiler, extra, true);
+    const res = await resolveMakefileConfig(mk, root, compiler, extra, true);
     configs.push(...res.configs);
   }
   for (const db of findCmakeDb(root)) {
@@ -596,7 +601,7 @@ async function runGenerate(root: string, clickedUri: vscode.Uri | undefined, all
           const mkDir = path.dirname(mkFile);
           const mkBase = path.basename(mkFile);
           const fFlag = /^(?:makefile|gnumakefile)$/i.test(mkBase) ? [] : ['-f', mkBase];
-          const traced = traceAndLog(mkDir, 'make', [...fFlag, ...args], extra);
+          const traced = await traceAndLog(mkDir, 'make', [...fFlag, ...args], extra);
           if (traced.entries.length) {
             const name = makeLabel(mkFile, root) + (args.length ? ` (${args.join(' ')})` : '');
             await registerSingleConfig(root, { name, source: mkFile, kind: 'make', entries: traced.entries });
@@ -642,12 +647,15 @@ async function runGenerate(root: string, clickedUri: vscode.Uri | undefined, all
     log(`[${c.name}] Detected working dir(s): ${detectedDirs.join(', ')} -> remapping to root "${root}"`);
     const f = writeDb(
       store,
-      remapEntriesToRoot(
-        c.entries,
-        root,
-        (msg) => logWarn(`[${c.name}] ${msg}`),
-        (checked, missing) => (missing > 0 ? logWarn : log)(`[${c.name}] Path check: ${checked} unique path(s) checked, ${missing} missing`)
-      ),
+      sanitizeClangdEntries(
+        remapEntriesToRoot(
+          c.entries,
+          root,
+          (msg) => logWarn(`[${c.name}] ${msg}`),
+          (checked, missing) => (missing > 0 ? logWarn : log)(`[${c.name}] Path check: ${checked} unique path(s) checked, ${missing} missing`)
+        ),
+        root
+      ).entries,
       suffix
     );
     keepFiles.add(path.basename(f));
@@ -819,7 +827,7 @@ async function runSinglePickGenerate(root: string, cfg: ManifestConfig): Promise
   const preset = getPresets(root).find((p) => p.name === cfg.name);
   if (preset) {
     const [, extra] = compilerAndExtra(root);
-    const pr = runPreset(preset, root, extra);
+    const pr = await runPreset(preset, root, extra);
     if (pr.entries.length) {
       await registerSingleConfig(root, { name: preset.name, source: pr.source, kind: 'make', entries: pr.entries });
       return true;

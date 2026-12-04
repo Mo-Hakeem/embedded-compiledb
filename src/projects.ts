@@ -729,6 +729,176 @@ export function extractMakefileTargets(makePath: string): string[] {
   return found.slice(0, 4);
 }
 
+export type TraceResult = {
+  entries: CompileDbEntry[];
+  error?: string;
+  exitCode?: number | null;
+  stdoutLines?: number;
+  cmdLine?: string;
+  detectedDirs?: string[];
+};
+
+const compilerIncCache = new Map<string, string[]>();
+
+export function queryCompilerIncludes(compiler: string, cwd: string): string[] {
+  if (!compiler) return [];
+  const key = compiler.trim();
+  const cached = compilerIncCache.get(key);
+  if (cached) return cached;
+  const out: string[] = [];
+  try {
+    const res = cp.spawnSync(key, ['-E', '-Wp,-v', '-x', 'c', '-'], {
+      cwd, input: '', encoding: 'utf8', timeout: 5000, shell: process.platform === 'win32',
+    });
+    const text = (res.stderr || '') + '\n' + (res.stdout || '');
+    let inside = false;
+    for (const raw of text.split(/\r?\n/)) {
+      const line = raw.trim();
+      if (line.includes('#include <...> search starts here:')) { inside = true; continue; }
+      if (line.includes('End of search list.')) { inside = false; break; }
+      if (inside && line) {
+        const norm = normalizeCygwinPath(line);
+        const abs = path.resolve(norm).replace(/\\/g, '/');
+        if (fs.existsSync(abs) && !out.includes(abs)) out.push(abs);
+      }
+    }
+  } catch { /* compiler not runnable or missing */ }
+  compilerIncCache.set(key, out);
+  return out;
+}
+
+const UNSUPPORTED_CLANGD_FLAG = /^-m(?:lx16|ram-align|dpage|fix-|no-dp|tiny|near|far|big-endian|little-endian|no-unaligned-access)/i;
+
+export function sanitizeClangdEntries(
+  entries: CompileDbEntry[],
+  cwd: string
+): { entries: CompileDbEntry[]; strippedFlags: string[]; sysIncludes: string[] } {
+  const strippedSet = new Set<string>();
+  const sysIncSet = new Set<string>();
+  const out = entries.map((e) => {
+    const argv = e.arguments ? [...e.arguments] : [];
+    const filtered: string[] = [];
+    for (let i = 0; i < argv.length; i++) {
+      const a = argv[i];
+      if (i > 0 && UNSUPPORTED_CLANGD_FLAG.test(a)) {
+        strippedSet.add(a);
+        continue;
+      }
+      filtered.push(a);
+    }
+    const comp = filtered[0] || '';
+    const sysIncs = queryCompilerIncludes(comp, cwd);
+    for (const inc of sysIncs) {
+      sysIncSet.add(inc);
+      const already = filtered.some((x, idx) =>
+        x === `-I${inc}` || x === `-isystem${inc}` || (x === '-isystem' && filtered[idx + 1] === inc)
+      );
+      if (!already) filtered.push('-isystem', inc);
+    }
+    return { ...e, arguments: filtered };
+  });
+  return { entries: out, strippedFlags: [...strippedSet], sysIncludes: [...sysIncSet] };
+}
+
+function runSpawnAsync(
+  cmd: string,
+  args: string[],
+  cwd: string,
+  shell: boolean,
+  timeoutMs: number,
+  onProgress?: (elapsedSec: number, lines: number) => void
+): Promise<{ status: number | null; stdout: string; stderr: string; error?: Error; timedOut?: boolean }> {
+  return new Promise((resolve) => {
+    let stdout = '';
+    let stderr = '';
+    let lineCount = 0;
+    let settled = false;
+    let timedOut = false;
+    const start = Date.now();
+    let child: cp.ChildProcess;
+    try {
+      child = cp.spawn(cmd, args, { cwd, shell, stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (err) {
+      resolve({ status: null, stdout: '', stderr: '', error: err instanceof Error ? err : new Error(String(err)) });
+      return;
+    }
+    const progressTimer = onProgress ? setInterval(() => {
+      onProgress(Math.round((Date.now() - start) / 1000), lineCount);
+    }, 10000) : undefined;
+    const killTimer = setTimeout(() => {
+      timedOut = true;
+      try { child.kill(); } catch { /* ignore */ }
+    }, timeoutMs);
+    const finish = (res: { status: number | null; stdout: string; stderr: string; error?: Error; timedOut?: boolean }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(killTimer);
+      if (progressTimer) clearInterval(progressTimer);
+      resolve(res);
+    };
+    child.stdout?.on('data', (d: Buffer) => {
+      const s = d.toString('utf8');
+      stdout += s;
+      for (let i = 0; i < s.length; i++) if (s.charCodeAt(i) === 10) lineCount++;
+    });
+    child.stderr?.on('data', (d: Buffer) => { stderr += d.toString('utf8'); });
+    child.on('error', (err) => finish({ status: null, stdout, stderr, error: err, timedOut }));
+    child.on('close', (code) => finish({ status: code, stdout, stderr, timedOut }));
+  });
+}
+
+export async function traceMakefileAsync(
+  cwd: string,
+  command = 'make',
+  args: string[] = [],
+  extra: string[] = [],
+  timeoutMs = 180000,
+  onProgress?: (elapsedSec: number, lines: number) => void
+): Promise<TraceResult> {
+  const fullArgs = ['-n', '-B', '-w', ...args];
+  const candidates = command === 'make' ? ['make', 'mingw32-make', 'gmake'] : [command];
+  let cmdUsed = command;
+  let cmdLine = `${cmdUsed} ${fullArgs.join(' ')}`;
+  let usedShell = false;
+  let res = await runSpawnAsync(cmdUsed, fullArgs, cwd, false, timeoutMs, onProgress);
+  if (res.error) {
+    for (const alt of candidates.slice(1)) {
+      const r2 = await runSpawnAsync(alt, fullArgs, cwd, false, timeoutMs, onProgress);
+      if (!r2.error) { res = r2; cmdUsed = alt; cmdLine = `${alt} ${fullArgs.join(' ')}`; break; }
+    }
+  }
+  if (res.error && process.platform === 'win32') {
+    for (const alt of candidates) {
+      const r2 = await runSpawnAsync(alt, fullArgs, cwd, true, timeoutMs, onProgress);
+      if (!r2.error && (r2.status === 0 || r2.stdout.trim())) {
+        res = r2; cmdUsed = alt; cmdLine = `${alt} ${fullArgs.join(' ')}`; usedShell = true; break;
+      }
+    }
+  }
+  if (res.status !== 0 && /unknown|invalid|unrecognized/i.test(res.stderr) && /-w/.test(res.stderr)) {
+    const fallbackArgs = ['-n', '-B', ...args];
+    cmdLine = `${cmdUsed} ${fallbackArgs.join(' ')}`;
+    res = await runSpawnAsync(cmdUsed, fallbackArgs, cwd, usedShell, timeoutMs, onProgress);
+  }
+  const stdout = res.stdout || '';
+  const stdoutLines = stdout ? stdout.split(/\r?\n/).length : 0;
+  const dirSeen = new Set<string>();
+  const entries = parseMakeDryRunOutput(stdout, cwd, extra, (d, reason) => dirSeen.add(`${d} (${reason})`));
+  const detectedDirs = [...dirSeen];
+  if (entries.length > 0) {
+    const errNote = res.timedOut ? `timed out after ${Math.round(timeoutMs / 1000)}s (partial output)` : undefined;
+    return { entries, exitCode: res.status, stdoutLines, cmdLine, detectedDirs, error: errNote };
+  }
+  if (res.timedOut) {
+    return { entries: [], error: `make dry-run timed out after ${Math.round(timeoutMs / 1000)}s`, exitCode: res.status, stdoutLines, cmdLine, detectedDirs };
+  }
+  if (res.error) return { entries: [], error: res.error.message, exitCode: res.status, stdoutLines, cmdLine, detectedDirs };
+  if (res.status !== 0) {
+    return { entries: [], error: (res.stderr || stdout || `exit code ${res.status}`).trim(), exitCode: res.status, stdoutLines, cmdLine, detectedDirs };
+  }
+  return { entries: [], exitCode: res.status, stdoutLines, cmdLine, detectedDirs };
+}
+
 export function traceMakefile(
   cwd: string,
   command = 'make',
