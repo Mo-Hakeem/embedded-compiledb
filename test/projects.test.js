@@ -324,6 +324,7 @@ test('normalizeCygwinPath & remapEntriesToRoot: converts /cygdrive paths and rep
   const { normalizeCygwinPath, parseMakeDryRunOutput, remapEntriesToRoot } = await import('../out/projects.js');
   const os = require('node:os');
   assert.strictEqual(normalizeCygwinPath('/cygdrive/d/Projects/foo', true), 'D:/Projects/foo');
+  assert.strictEqual(normalizeCygwinPath('C:/cygdrive/c/D/Z-Platform/app', true), 'C:/D/Z-Platform/app');
   assert.strictEqual(normalizeCygwinPath('/cygdrive/c', true), 'C:/');
 
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cdb-cyg-'));

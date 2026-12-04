@@ -451,27 +451,30 @@ function isCompilerExe(tok: string): boolean {
 
 export function normalizeCygwinPath(p: string, win32 = process.platform === 'win32'): string {
   if (!p || !win32) return p;
-  const m = /^\/cygdrive\/([a-zA-Z])(?:\/(.*))?$/.exec(p);
+  const m = /^(?:[A-Za-z]:)?[\\/]cygdrive[\\/]([a-zA-Z])(?:[\\/](.*))?$/.exec(p);
   if (!m) return p;
   const drive = m[1].toUpperCase();
-  const rest = m[2] ?? '';
+  const rest = (m[2] ?? '').replace(/\\/g, '/');
   return rest ? `${drive}:/${rest}` : `${drive}:/`;
 }
 
 export function remapEntriesToRoot(
   entries: CompileDbEntry[],
   rootDir: string,
-  onMissingPath?: (msg: string) => void
+  onMissingPath?: (msg: string) => void,
+  onSummary?: (checkedCount: number, missingCount: number) => void
 ): CompileDbEntry[] {
   const rootNorm = path.resolve(normalizeCygwinPath(rootDir)).replace(/\\/g, '/');
+  const checked = new Set<string>();
   const reported = new Set<string>();
   const checkExists = (kind: string, rawVal: string, resolved: string, baseDir: string): void => {
-    if (!onMissingPath || !resolved) return;
+    if (!resolved) return;
     const key = `${kind}|${resolved}`;
-    if (reported.has(key)) return;
+    if (checked.has(key)) return;
+    checked.add(key);
     if (!fs.existsSync(resolved)) {
       reported.add(key);
-      onMissingPath(`Missing ${kind} path: "${resolved}" (from "${rawVal}", base "${baseDir.replace(/\\/g, '/')}")`);
+      onMissingPath?.(`Missing ${kind} path: "${resolved}" (from "${rawVal}", base "${baseDir.replace(/\\/g, '/')}")`);
     }
   };
   const resolveRel = (baseDir: string, val: string): string => {
@@ -484,7 +487,7 @@ export function remapEntriesToRoot(
   const pathJoined = /^(-I|-isystem|-iquote|-idirafter|-include|-imacros|-isysroot|--sysroot=|-L)(.+)$/;
   const nonPathTwoTok = new Set(['-D', '-U', '-MF', '-MT', '-MQ', '-target', '-Xclang', '-arch', '-x', '-T']);
 
-  return entries.map((e) => {
+  const out = entries.map((e) => {
     const entryDir = e.directory ? normalizeCygwinPath(e.directory) : '';
     const baseDir = entryDir ? path.resolve(rootNorm, entryDir) : path.resolve(rootNorm);
     const fileAbs = resolveRel(baseDir, e.file);
@@ -525,6 +528,8 @@ export function remapEntriesToRoot(
     }
     return { directory: rootNorm, file: fileAbs, arguments: outArgs };
   });
+  onSummary?.(checked.size, reported.size);
+  return out;
 }
 
 export function parseMakeDryRunOutput(stdout: string, initialDir: string, extra: string[]): CompileDbEntry[] {

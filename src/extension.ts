@@ -165,7 +165,12 @@ async function registerSingleConfig(root: string, c: CompileDbConfig): Promise<v
   // Drop stale 0-entry placeholders for the same source file and replace same-name entry
   const others = (existing?.configs ?? []).filter((x) => x.name !== c.name && !(x.entries === 0 && normPath(x.source) === normPath(c.source)));
   const suffix = `.${sanitize(c.name)}_${shortHash(c.name)}`;
-  const remapped = remapEntriesToRoot(c.entries, root, (msg) => log(`[${c.name}] ${msg}`));
+  const remapped = remapEntriesToRoot(
+    c.entries,
+    root,
+    (msg) => log(`[${c.name}] ${msg}`),
+    (checked, missing) => log(`[${c.name}] Path check: ${checked} unique path(s) checked, ${missing} missing`)
+  );
   const writtenFile = writeDb(store, remapped, suffix);
   const rootDb = path.join(root, 'compile_commands.json');
   fs.copyFileSync(writtenFile, rootDb);
@@ -604,7 +609,16 @@ async function runGenerate(root: string, clickedUri: vscode.Uri | undefined, all
   const written: { config: CompileDbConfig; file: string }[] = [];
   for (const c of usable) {
     const suffix = `.${sanitize(c.name)}_${shortHash(c.name)}`;
-    const f = writeDb(store, remapEntriesToRoot(c.entries, root, (msg) => log(`[${c.name}] ${msg}`)), suffix);
+    const f = writeDb(
+      store,
+      remapEntriesToRoot(
+        c.entries,
+        root,
+        (msg) => log(`[${c.name}] ${msg}`),
+        (checked, missing) => log(`[${c.name}] Path check: ${checked} unique path(s) checked, ${missing} missing`)
+      ),
+      suffix
+    );
     keepFiles.add(path.basename(f));
     written.push({ config: c, file: f });
   }
@@ -710,18 +724,20 @@ async function switchConfig(): Promise<void> {
     const store = storeDir(root);
     const manifest = readManifest(store);
     log(`switchConfig(root="${root}"): manifestConfigs=${manifest?.configs.length ?? 0} active="${manifest?.active ?? ''}"`);
-    const items: Array<vscode.QuickPickItem & { config?: ManifestConfig; action?: 'rescan' | 'genAll' | 'logs' }> = [
+    const items: Array<vscode.QuickPickItem & { config?: ManifestConfig; action?: 'genActive' | 'rescan' | 'genAll' | 'logs' }> = [
       ...(manifest?.configs ?? []).map((c) => ({
         label: `${c.name === manifest?.active ? '$(check) ' : ''}${c.name}`,
         description: `${c.kind} · ${c.entries ? c.entries + ' entries' : 'not generated yet'}`,
         config: c,
       })),
+      { label: '$(gear) Generate Active Configuration', description: 'Regenerate compile_commands.json for active config', action: 'genActive' },
       { label: '$(refresh) Rescan Workspace Projects', description: 'Refresh discovered Makefiles & IDE projects', action: 'rescan' },
       { label: '$(layers) Generate for All Configurations', description: 'Run generation across all discovered configs', action: 'genAll' },
       { label: '$(output) Show CompileDB Output Logs', description: 'Open the CompileDB output channel', action: 'logs' },
     ];
     const pick = await vscode.window.showQuickPick(items, { placeHolder: 'Active compile DB for clangd' });
     if (!pick) { log('switchConfig: cancelled by user'); return; }
+    if (pick.action === 'genActive') { await generate(); return; }
     if (pick.action === 'rescan') { await rescanWorkspace(false); return; }
     if (pick.action === 'genAll') { await generateAll(); return; }
     if (pick.action === 'logs') { outLog.show(true); return; }
@@ -732,7 +748,25 @@ async function switchConfig(): Promise<void> {
       await runSinglePickGenerate(root, pick.config);
       return;
     }
-    fs.copyFileSync(src, path.join(root, 'compile_commands.json'));
+    const dst = path.join(root, 'compile_commands.json');
+    try {
+      const parsed = JSON.parse(fs.readFileSync(src, 'utf8'));
+      if (Array.isArray(parsed)) {
+        const remapped = remapEntriesToRoot(
+          parsed,
+          root,
+          (msg) => log(`[${pick.config!.name}] ${msg}`),
+          (checked, missing) => log(`[${pick.config!.name}] Path check: ${checked} unique path(s) checked, ${missing} missing`)
+        );
+        const body = JSON.stringify(remapped, null, 2) + '\n';
+        fs.writeFileSync(src, body, 'utf8');
+        fs.writeFileSync(dst, body, 'utf8');
+      } else {
+        fs.copyFileSync(src, dst);
+      }
+    } catch {
+      fs.copyFileSync(src, dst);
+    }
     manifest.active = pick.config.name;
     fs.writeFileSync(path.join(store, 'compiledb.manifest.json'), JSON.stringify(manifest, null, 2) + '\n', 'utf8');
     await contextGlobalState.update(stateKey(root), pick.config.name);
@@ -1052,13 +1086,6 @@ export function activate(context: vscode.ExtensionContext) {
   statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 50);
   statusBar.command = 'compiledb.switchConfig';
   context.subscriptions.push(statusBar);
-  // dedicated Generate button — sits left of the config switcher
-  const genBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 49);
-  genBar.text = '$(gear) CompileDB';
-  genBar.tooltip = 'CompileDB: Generate active configuration (or all on first run)';
-  genBar.command = 'compiledb.generate';
-  genBar.show();
-  context.subscriptions.push(genBar);
   context.subscriptions.push(
     vscode.commands.registerCommand('compiledb.generate', (uri?: vscode.Uri) => generate(uri)),
     vscode.commands.registerCommand('compiledb.generateAll', generateAll),
