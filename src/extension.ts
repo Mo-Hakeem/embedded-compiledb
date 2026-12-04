@@ -4,7 +4,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import {
   CompileDbConfig, CompileDbEntry, extractMakefileTargets, findCmakeDb, findProjectFiles, parseCproject,
-  parseEwp, parseMakeDryRunOutput, parseMakefile, parsePlatformIO, parseUvprojx, sanitize, traceMakefile, writeDb,
+  parseEwp, parseMakeDryRunOutput, parseMakefile, parsePlatformIO, parseUvprojx, remapEntriesToRoot, sanitize, traceMakefile, writeDb,
 } from './projects';
 
 let outLog: vscode.OutputChannel;
@@ -165,7 +165,8 @@ async function registerSingleConfig(root: string, c: CompileDbConfig): Promise<v
   // Drop stale 0-entry placeholders for the same source file and replace same-name entry
   const others = (existing?.configs ?? []).filter((x) => x.name !== c.name && !(x.entries === 0 && normPath(x.source) === normPath(c.source)));
   const suffix = `.${sanitize(c.name)}_${shortHash(c.name)}`;
-  const writtenFile = writeDb(store, c.entries, suffix);
+  const remapped = remapEntriesToRoot(c.entries, root);
+  const writtenFile = writeDb(store, remapped, suffix);
   const rootDb = path.join(root, 'compile_commands.json');
   fs.copyFileSync(writtenFile, rootDb);
   const manifest: Manifest = {
@@ -603,7 +604,7 @@ async function runGenerate(root: string, clickedUri: vscode.Uri | undefined, all
   const written: { config: CompileDbConfig; file: string }[] = [];
   for (const c of usable) {
     const suffix = `.${sanitize(c.name)}_${shortHash(c.name)}`;
-    const f = writeDb(store, c.entries, suffix);
+    const f = writeDb(store, remapEntriesToRoot(c.entries, root), suffix);
     keepFiles.add(path.basename(f));
     written.push({ config: c, file: f });
   }

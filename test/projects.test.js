@@ -272,3 +272,50 @@ test('parseMakefile & parseMakeDryRunOutput: -U, unexpanded $(VAR), /usr/bin/mak
   assert.ok(entries[0].arguments.includes('-Ia'));
   assert.ok(entries[0].arguments.includes('-Ib'));
 });
+
+test('remapEntriesToRoot: remaps subdirectory relative paths to workspace root', async () => {
+  const { remapEntriesToRoot } = await import('../out/projects.js');
+  const root = path.join('/workspace', 'repo');
+  const subDir = path.join(root, 'sub', 'app');
+  const remapped = remapEntriesToRoot(
+    [
+      {
+        directory: subDir,
+        file: 'src/main.c',
+        arguments: [
+          'arm-none-eabi-gcc',
+          '-Iinc',
+          '-I',
+          '../shared',
+          '-isystem',
+          'sys',
+          '-include',
+          'cfg.h',
+          '-D',
+          'FOO=1',
+          '-c',
+          'src/main.c',
+          '-o',
+          'build/main.o',
+        ],
+      },
+    ],
+    root
+  );
+
+  assert.strictEqual(remapped.length, 1);
+  const e = remapped[0];
+  const norm = (p) => path.resolve(p).replace(/\\/g, '/');
+  assert.strictEqual(e.directory, norm(root));
+  assert.strictEqual(e.file, norm(path.join(subDir, 'src/main.c')));
+  assert.ok(e.arguments.includes(`-I${norm(path.join(subDir, 'inc'))}`));
+  const iIdx = e.arguments.indexOf('-I');
+  assert.strictEqual(e.arguments[iIdx + 1], norm(path.join(subDir, '../shared')));
+  const isysIdx = e.arguments.indexOf('-isystem');
+  assert.strictEqual(e.arguments[isysIdx + 1], norm(path.join(subDir, 'sys')));
+  const incIdx = e.arguments.indexOf('-include');
+  assert.strictEqual(e.arguments[incIdx + 1], norm(path.join(subDir, 'cfg.h')));
+  assert.ok(e.arguments.includes(norm(path.join(subDir, 'src/main.c'))));
+  const oIdx = e.arguments.indexOf('-o');
+  assert.strictEqual(e.arguments[oIdx + 1], norm(path.join(subDir, 'build/main.o')));
+});

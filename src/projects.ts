@@ -449,6 +449,48 @@ function isCompilerExe(tok: string): boolean {
   return /(?:^|-)(?:gcc|g\+\+|clang|clang\+\+|cc|c\+\+|armclang|tiarmclang|armcc|iccarm|iccrx|ccrx|sdcc|cl)(?:-[\d.]+)?$/.test(base);
 }
 
+export function remapEntriesToRoot(entries: CompileDbEntry[], rootDir: string): CompileDbEntry[] {
+  const rootNorm = path.resolve(rootDir).replace(/\\/g, '/');
+  const resolveRel = (baseDir: string, val: string): string => {
+    if (!val) return val;
+    if (path.isAbsolute(val) || /^[A-Za-z]:[\\/]/.test(val)) return val.replace(/\\/g, '/');
+    return path.resolve(baseDir, val).replace(/\\/g, '/');
+  };
+  const pathTwoTok = new Set(['-I', '-isystem', '-iquote', '-idirafter', '-include', '-imacros', '-isysroot', '--sysroot', '-o', '-L']);
+  const pathJoined = /^(-I|-isystem|-iquote|-idirafter|-isysroot|--sysroot=|-L)(.+)$/;
+  const nonPathTwoTok = new Set(['-D', '-U', '-MF', '-MT', '-MQ', '-target', '-Xclang', '-arch', '-x', '-T']);
+
+  return entries.map((e) => {
+    const baseDir = e.directory ? path.resolve(rootDir, e.directory) : path.resolve(rootDir);
+    const fileAbs = resolveRel(baseDir, e.file);
+    const argv = e.arguments ? [...e.arguments] : [];
+    const outArgs: string[] = [];
+    for (let i = 0; i < argv.length; i++) {
+      const a = argv[i];
+      if (nonPathTwoTok.has(a) && i + 1 < argv.length) {
+        outArgs.push(a, argv[++i]);
+        continue;
+      }
+      if (pathTwoTok.has(a) && i + 1 < argv.length) {
+        const val = argv[++i];
+        outArgs.push(a, (a === '-o' && (val === 'nul' || val === '/dev/null')) ? val : resolveRel(baseDir, val));
+        continue;
+      }
+      const jm = pathJoined.exec(a);
+      if (jm) {
+        outArgs.push(`${jm[1]}${resolveRel(baseDir, jm[2])}`);
+        continue;
+      }
+      if (!a.startsWith('-') && /\.(c|cc|cpp|cxx|s|S)$/i.test(a)) {
+        outArgs.push(resolveRel(baseDir, a));
+        continue;
+      }
+      outArgs.push(a);
+    }
+    return { directory: rootNorm, file: fileAbs, arguments: outArgs };
+  });
+}
+
 export function parseMakeDryRunOutput(stdout: string, initialDir: string, extra: string[]): CompileDbEntry[] {
   const dirStack: string[] = [path.resolve(initialDir)];
   const byFile = new Map<string, CompileDbEntry>();
