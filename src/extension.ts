@@ -165,7 +165,7 @@ async function registerSingleConfig(root: string, c: CompileDbConfig): Promise<v
   // Drop stale 0-entry placeholders for the same source file and replace same-name entry
   const others = (existing?.configs ?? []).filter((x) => x.name !== c.name && !(x.entries === 0 && normPath(x.source) === normPath(c.source)));
   const suffix = `.${sanitize(c.name)}_${shortHash(c.name)}`;
-  const remapped = remapEntriesToRoot(c.entries, root);
+  const remapped = remapEntriesToRoot(c.entries, root, (msg) => log(`[${c.name}] ${msg}`));
   const writtenFile = writeDb(store, remapped, suffix);
   const rootDb = path.join(root, 'compile_commands.json');
   fs.copyFileSync(writtenFile, rootDb);
@@ -604,7 +604,7 @@ async function runGenerate(root: string, clickedUri: vscode.Uri | undefined, all
   const written: { config: CompileDbConfig; file: string }[] = [];
   for (const c of usable) {
     const suffix = `.${sanitize(c.name)}_${shortHash(c.name)}`;
-    const f = writeDb(store, remapEntriesToRoot(c.entries, root), suffix);
+    const f = writeDb(store, remapEntriesToRoot(c.entries, root, (msg) => log(`[${c.name}] ${msg}`)), suffix);
     keepFiles.add(path.basename(f));
     written.push({ config: c, file: f });
   }

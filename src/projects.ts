@@ -449,20 +449,46 @@ function isCompilerExe(tok: string): boolean {
   return /(?:^|-)(?:gcc|g\+\+|clang|clang\+\+|cc|c\+\+|armclang|tiarmclang|armcc|iccarm|iccrx|ccrx|sdcc|cl)(?:-[\d.]+)?$/.test(base);
 }
 
-export function remapEntriesToRoot(entries: CompileDbEntry[], rootDir: string): CompileDbEntry[] {
-  const rootNorm = path.resolve(rootDir).replace(/\\/g, '/');
+export function normalizeCygwinPath(p: string, win32 = process.platform === 'win32'): string {
+  if (!p || !win32) return p;
+  const m = /^\/cygdrive\/([a-zA-Z])(?:\/(.*))?$/.exec(p);
+  if (!m) return p;
+  const drive = m[1].toUpperCase();
+  const rest = m[2] ?? '';
+  return rest ? `${drive}:/${rest}` : `${drive}:/`;
+}
+
+export function remapEntriesToRoot(
+  entries: CompileDbEntry[],
+  rootDir: string,
+  onMissingPath?: (msg: string) => void
+): CompileDbEntry[] {
+  const rootNorm = path.resolve(normalizeCygwinPath(rootDir)).replace(/\\/g, '/');
+  const reported = new Set<string>();
+  const checkExists = (kind: string, rawVal: string, resolved: string, baseDir: string): void => {
+    if (!onMissingPath || !resolved) return;
+    const key = `${kind}|${resolved}`;
+    if (reported.has(key)) return;
+    if (!fs.existsSync(resolved)) {
+      reported.add(key);
+      onMissingPath(`Missing ${kind} path: "${resolved}" (from "${rawVal}", base "${baseDir.replace(/\\/g, '/')}")`);
+    }
+  };
   const resolveRel = (baseDir: string, val: string): string => {
-    if (!val) return val;
-    if (path.isAbsolute(val) || /^[A-Za-z]:[\\/]/.test(val)) return val.replace(/\\/g, '/');
-    return path.resolve(baseDir, val).replace(/\\/g, '/');
+    const v = normalizeCygwinPath(val);
+    if (!v) return v;
+    if (path.isAbsolute(v) || /^[A-Za-z]:[\\/]/.test(v)) return path.resolve(v).replace(/\\/g, '/');
+    return path.resolve(baseDir, v).replace(/\\/g, '/');
   };
   const pathTwoTok = new Set(['-I', '-isystem', '-iquote', '-idirafter', '-include', '-imacros', '-isysroot', '--sysroot', '-o', '-L']);
-  const pathJoined = /^(-I|-isystem|-iquote|-idirafter|-isysroot|--sysroot=|-L)(.+)$/;
+  const pathJoined = /^(-I|-isystem|-iquote|-idirafter|-include|-imacros|-isysroot|--sysroot=|-L)(.+)$/;
   const nonPathTwoTok = new Set(['-D', '-U', '-MF', '-MT', '-MQ', '-target', '-Xclang', '-arch', '-x', '-T']);
 
   return entries.map((e) => {
-    const baseDir = e.directory ? path.resolve(rootDir, e.directory) : path.resolve(rootDir);
+    const entryDir = e.directory ? normalizeCygwinPath(e.directory) : '';
+    const baseDir = entryDir ? path.resolve(rootNorm, entryDir) : path.resolve(rootNorm);
     const fileAbs = resolveRel(baseDir, e.file);
+    checkExists('source', e.file, fileAbs, baseDir);
     const argv = e.arguments ? [...e.arguments] : [];
     const outArgs: string[] = [];
     for (let i = 0; i < argv.length; i++) {
@@ -473,16 +499,26 @@ export function remapEntriesToRoot(entries: CompileDbEntry[], rootDir: string): 
       }
       if (pathTwoTok.has(a) && i + 1 < argv.length) {
         const val = argv[++i];
-        outArgs.push(a, (a === '-o' && (val === 'nul' || val === '/dev/null')) ? val : resolveRel(baseDir, val));
+        if (a === '-o' && (val === 'nul' || val === '/dev/null')) {
+          outArgs.push(a, val);
+        } else {
+          const resolved = resolveRel(baseDir, val);
+          if (a !== '-o') checkExists(a, val, resolved, baseDir);
+          outArgs.push(a, resolved);
+        }
         continue;
       }
       const jm = pathJoined.exec(a);
       if (jm) {
-        outArgs.push(`${jm[1]}${resolveRel(baseDir, jm[2])}`);
+        const resolved = resolveRel(baseDir, jm[2]);
+        checkExists(jm[1].replace(/=$/, ''), jm[2], resolved, baseDir);
+        outArgs.push(`${jm[1]}${resolved}`);
         continue;
       }
       if (!a.startsWith('-') && /\.(c|cc|cpp|cxx|s|S)$/i.test(a)) {
-        outArgs.push(resolveRel(baseDir, a));
+        const resolved = resolveRel(baseDir, a);
+        checkExists('source', a, resolved, baseDir);
+        outArgs.push(resolved);
         continue;
       }
       outArgs.push(a);
@@ -492,7 +528,7 @@ export function remapEntriesToRoot(entries: CompileDbEntry[], rootDir: string): 
 }
 
 export function parseMakeDryRunOutput(stdout: string, initialDir: string, extra: string[]): CompileDbEntry[] {
-  const dirStack: string[] = [path.resolve(initialDir)];
+  const dirStack: string[] = [path.resolve(normalizeCygwinPath(initialDir))];
   const byFile = new Map<string, CompileDbEntry>();
   const joined = stdout.replace(/\\\r?\n/g, ' ');
 
@@ -500,7 +536,7 @@ export function parseMakeDryRunOutput(stdout: string, initialDir: string, extra:
     const line = rawLine.trim();
     if (!line || line.startsWith('#')) continue;
     const enterM = /^[^\s:]*(?:make(?:\.exe)?(?:\[\d+\])?):\s+Entering directory\s+[`']([^'`]+)['"]/.exec(line);
-    if (enterM) { dirStack.push(path.resolve(enterM[1])); continue; }
+    if (enterM) { dirStack.push(path.resolve(normalizeCygwinPath(enterM[1]))); continue; }
     const leaveM = /^[^\s:]*(?:make(?:\.exe)?(?:\[\d+\])?):\s+Leaving directory\s+[`']([^'`]+)['"]/.exec(line);
     if (leaveM) { if (dirStack.length > 1) dirStack.pop(); continue; }
 
@@ -510,7 +546,8 @@ export function parseMakeDryRunOutput(stdout: string, initialDir: string, extra:
       if (tokens.length >= 2 && tokens[0].toLowerCase() === 'cd') {
         const cdTarget = (tokens[1].toLowerCase() === '/d' && tokens.length >= 3) ? tokens[2] : tokens[1];
         if (cdTarget && !cdTarget.startsWith('-')) {
-          curDir = path.isAbsolute(cdTarget) ? cdTarget : path.resolve(curDir, cdTarget);
+          const cdNorm = normalizeCygwinPath(cdTarget);
+          curDir = path.isAbsolute(cdNorm) ? cdNorm : path.resolve(curDir, cdNorm);
           continue;
         }
       }
@@ -527,7 +564,8 @@ export function parseMakeDryRunOutput(stdout: string, initialDir: string, extra:
       const expanded: string[] = [];
       for (const t of tokens) {
         if (t.startsWith('@') && t.length > 1) {
-          const rsp = path.isAbsolute(t.slice(1)) ? t.slice(1) : path.join(curDir, t.slice(1));
+          const rspRaw = normalizeCygwinPath(t.slice(1));
+          const rsp = path.isAbsolute(rspRaw) ? rspRaw : path.join(curDir, rspRaw);
           try {
             expanded.push(...tokenizeCmd(fs.readFileSync(rsp, 'utf8').replace(/\r?\n/g, ' ')));
             continue;
@@ -555,7 +593,8 @@ export function parseMakeDryRunOutput(stdout: string, initialDir: string, extra:
         const t = tokens[i];
         if (t === '-I' && i + 1 < tokens.length && tokens[i + 1].includes(',')) {
           const rest = tokens[++i];
-          const literal = path.isAbsolute(rest) ? rest : path.resolve(curDir, rest);
+          const restNorm = normalizeCygwinPath(rest);
+          const literal = path.isAbsolute(restNorm) ? restNorm : path.resolve(curDir, restNorm);
           if (!fs.existsSync(literal)) {
             for (const part of rest.split(',')) {
               if (part.trim()) normalizedTokens.push('-I' + part.trim());
@@ -567,7 +606,8 @@ export function parseMakeDryRunOutput(stdout: string, initialDir: string, extra:
         }
         if (t.startsWith('-I') && t.length > 2 && t.includes(',')) {
           const rest = t.slice(2);
-          const literal = path.isAbsolute(rest) ? rest : path.resolve(curDir, rest);
+          const restNorm = normalizeCygwinPath(rest);
+          const literal = path.isAbsolute(restNorm) ? restNorm : path.resolve(curDir, restNorm);
           if (!fs.existsSync(literal)) {
             for (const part of rest.split(',')) {
               if (part.trim()) normalizedTokens.push('-I' + part.trim());
@@ -579,7 +619,8 @@ export function parseMakeDryRunOutput(stdout: string, initialDir: string, extra:
       }
       const argsNorm = [...normalizedTokens, ...extra];
       for (const src of sources) {
-        const abs = (path.isAbsolute(src) ? src : path.resolve(curDir, src)).replace(/\\/g, '/');
+        const srcNorm = normalizeCygwinPath(src);
+        const abs = (path.isAbsolute(srcNorm) ? srcNorm : path.resolve(curDir, srcNorm)).replace(/\\/g, '/');
         byFile.set(abs, { directory: dirNorm, file: abs, arguments: argsNorm });
       }
     }

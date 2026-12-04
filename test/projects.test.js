@@ -319,3 +319,48 @@ test('remapEntriesToRoot: remaps subdirectory relative paths to workspace root',
   const oIdx = e.arguments.indexOf('-o');
   assert.strictEqual(e.arguments[oIdx + 1], norm(path.join(subDir, 'build/main.o')));
 });
+
+test('normalizeCygwinPath & remapEntriesToRoot: converts /cygdrive paths and reports missing paths', async () => {
+  const { normalizeCygwinPath, parseMakeDryRunOutput, remapEntriesToRoot } = await import('../out/projects.js');
+  const os = require('node:os');
+  assert.strictEqual(normalizeCygwinPath('/cygdrive/d/Projects/foo', true), 'D:/Projects/foo');
+  assert.strictEqual(normalizeCygwinPath('/cygdrive/c', true), 'C:/');
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cdb-cyg-'));
+  const sub = path.join(tmp, 'sub');
+  const incDir = path.join(tmp, 'shared_inc');
+  fs.mkdirSync(sub, { recursive: true });
+  fs.mkdirSync(incDir, { recursive: true });
+  const mainC = path.join(sub, 'main.c');
+  fs.writeFileSync(mainC, 'int main(void) { return 0; }\n');
+
+  if (process.platform === 'win32') {
+    const toCyg = (p) => {
+      const r = path.resolve(p).replace(/\\/g, '/');
+      return '/cygdrive/' + r[0].toLowerCase() + r.slice(2);
+    };
+    const stdout = [
+      `make[1]: Entering directory '${toCyg(sub)}'`,
+      `arm-none-eabi-gcc -I${toCyg(incDir)} -Imissing_rel -c main.c -o build/main.o`,
+      `make[1]: Leaving directory '${toCyg(sub)}'`,
+    ].join('\n');
+    const parsed = parseMakeDryRunOutput(stdout, toCyg(tmp), []);
+    assert.strictEqual(parsed.length, 1);
+    const missing = [];
+    const remapped = remapEntriesToRoot(parsed, tmp, (msg) => missing.push(msg));
+    assert.strictEqual(remapped[0].directory, path.resolve(tmp).replace(/\\/g, '/'));
+    assert.strictEqual(remapped[0].file, path.resolve(mainC).replace(/\\/g, '/'));
+    assert.ok(remapped[0].arguments.includes(`-I${path.resolve(incDir).replace(/\\/g, '/')}`));
+    assert.strictEqual(missing.length, 1);
+    assert.ok(missing[0].includes('missing_rel'));
+  } else {
+    const missing = [];
+    remapEntriesToRoot([
+      { directory: sub, file: 'main.c', arguments: ['gcc', '-I../shared_inc', '-Imissing_rel', '-c', 'main.c', '-o', 'build/main.o'] },
+    ], tmp, (msg) => missing.push(msg));
+    assert.strictEqual(missing.length, 1);
+    assert.ok(missing[0].includes('missing_rel'));
+  }
+
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
